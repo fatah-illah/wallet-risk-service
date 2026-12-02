@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/fatah-illah/wallet-risk-service/internal/event"
+	"github.com/fatah-illah/wallet-risk-service/internal/store"
 )
 
 // The two examples of docs/events.md, Section 3, and their Kafka key.
@@ -159,9 +160,9 @@ type failingStore struct {
 	calls atomic.Int64
 }
 
-func (s *failingStore) Record(context.Context, event.Event) (bool, error) {
+func (s *failingStore) Record(context.Context, event.Event) (store.Result, error) {
 	s.calls.Add(1)
-	return false, errors.New("simulated transaction failure")
+	return store.Result{}, errors.New("simulated transaction failure")
 }
 
 func TestFailedTransactionIsNotCommittedAndIsRedelivered(t *testing.T) {
@@ -210,7 +211,7 @@ type gateStore struct {
 	once    atomic.Bool
 }
 
-func (s *gateStore) Record(ctx context.Context, ev event.Event) (bool, error) {
+func (s *gateStore) Record(ctx context.Context, ev event.Event) (store.Result, error) {
 	if s.once.CompareAndSwap(false, true) {
 		close(s.entered)
 		<-s.release

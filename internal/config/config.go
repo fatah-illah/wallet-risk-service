@@ -4,11 +4,15 @@ package config
 import (
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
+
+	"github.com/fatah-illah/wallet-risk-service/internal/rules"
 )
 
 // Config is the whole service configuration.
@@ -19,6 +23,11 @@ type Config struct {
 	Postgres Postgres
 	// KafkaBrokers are the seed brokers, as host:port.
 	KafkaBrokers []string
+	// Rules are the alert thresholds.
+	Rules rules.Config
+	// ActivityRetention is how long wallet_activity rows are kept, by occurredAt. It is at least
+	// the longest rule window, so the rules always see a whole window.
+	ActivityRetention time.Duration
 }
 
 // Postgres holds the connection settings for the service's own database. The owner role runs
@@ -65,6 +74,7 @@ type LookupFunc func(key string) (string, bool)
 // error lists every invalid variable by name; it never contains a variable's value.
 func Load(lookup LookupFunc) (Config, error) {
 	l := loader{lookup: lookup}
+	def := rules.DefaultConfig()
 
 	cfg := Config{
 		HTTPPort: l.port("HTTP_PORT", 8081),
@@ -79,12 +89,25 @@ func Load(lookup LookupFunc) (Config, error) {
 			AppPassword:   l.secret("POSTGRES_APP_PASSWORD"),
 		},
 		KafkaBrokers: l.hostPorts("KAFKA_BROKERS", "localhost:9092"),
+		Rules: rules.Config{
+			LargeTransferMinAmount: l.int64In("RULE_LARGE_TRANSFER_MIN_AMOUNT", def.LargeTransferMinAmount, 1, math.MaxInt64),
+			// At most 50, the number of ids an alert lists.
+			VelocityMinTransfers: int(l.int64In("RULE_VELOCITY_MIN_TRANSFERS", int64(def.VelocityMinTransfers), 2, 50)),
+			VelocityWindow:       l.duration("RULE_VELOCITY_WINDOW", def.VelocityWindow, time.Second, 24*time.Hour),
+			DrainPercent:         l.int64In("RULE_TOPUP_DRAIN_PERCENT", def.DrainPercent, 1, 100),
+			DrainWindow:          l.duration("RULE_TOPUP_DRAIN_WINDOW", def.DrainWindow, time.Second, 24*time.Hour),
+		},
+		ActivityRetention: l.duration("ACTIVITY_RETENTION", 24*time.Hour, time.Minute, 90*24*time.Hour),
 	}
 	if cfg.Postgres.AppUser == cfg.Postgres.OwnerUser {
 		l.fail("POSTGRES_APP_USER", "must differ from POSTGRES_USER (the app must not connect as the owner)")
 	}
 	if p := cfg.Postgres; p.AppPassword.Reveal() != "" && p.AppPassword.Reveal() == p.OwnerPassword.Reveal() {
 		l.fail("POSTGRES_APP_PASSWORD", "must differ from POSTGRES_PASSWORD")
+	}
+
+	if w := cfg.Rules.LongestWindow(); w > 0 && cfg.ActivityRetention > 0 && cfg.ActivityRetention < w {
+		l.fail("ACTIVITY_RETENTION", "must be at least the longest rule window (RULE_VELOCITY_WINDOW, RULE_TOPUP_DRAIN_WINDOW)")
 	}
 
 	if len(l.problems) > 0 {
@@ -150,6 +173,34 @@ func (l *loader) port(key string, def int) int {
 		return 0
 	}
 	return n
+}
+
+// int64In reads a base-10 integer in [lo, hi].
+func (l *loader) int64In(key string, def, lo, hi int64) int64 {
+	v, ok := l.get(key)
+	if !ok {
+		return def
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n < lo || n > hi {
+		l.fail(key, fmt.Sprintf("must be an integer from %d to %d", lo, hi))
+		return 0
+	}
+	return n
+}
+
+// duration reads a Go duration such as 10m or 24h in [lo, hi].
+func (l *loader) duration(key string, def, lo, hi time.Duration) time.Duration {
+	v, ok := l.get(key)
+	if !ok {
+		return def
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d < lo || d > hi {
+		l.fail(key, fmt.Sprintf("must be a duration such as 10m or 24h, from %s to %s", lo, hi))
+		return 0
+	}
+	return d
 }
 
 // hostPorts reads a comma-separated list of host:port addresses.

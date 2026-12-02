@@ -20,6 +20,9 @@ import (
 // stop grace period, so the process exits on its own before it would be killed.
 const shutdownTimeout = 5 * time.Second
 
+// pruneInterval is how often wallet_activity is pruned (docs/PLAN.md, "Rule history").
+const pruneInterval = time.Hour
+
 // Run prepares the database, starts the consumer and the HTTP server, and blocks until ctx is
 // cancelled or either of them fails; then it stops both gracefully. It returns nil after a clean
 // shutdown, or the errors that stopped it.
@@ -38,11 +41,12 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	}
 	defer pool.Close()
 
+	events := store.NewEvents(pool, cfg.Rules)
 	cons, err := consumer.New(consumer.Config{
 		Brokers: cfg.KafkaBrokers,
 		Topic:   consumer.Topic,
 		Group:   consumer.Group,
-	}, store.NewEvents(pool), log)
+	}, events, log)
 	if err != nil {
 		_ = ln.Close()
 		return err
@@ -57,6 +61,13 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	// process exits and a restart redelivers the uncommitted record.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	pruned := make(chan struct{})
+	go func() {
+		defer close(pruned)
+		events.RunPruner(ctx, cfg.ActivityRetention, pruneInterval, log)
+	}()
+	defer func() { cancel(); <-pruned }()
+
 	consumerErr := make(chan error, 1)
 	go func() {
 		err := cons.Run(ctx)

@@ -6,12 +6,15 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
 
 	"github.com/fatah-illah/wallet-risk-service/internal/config"
+	"github.com/fatah-illah/wallet-risk-service/internal/event"
+	"github.com/fatah-illah/wallet-risk-service/internal/rules"
 	"github.com/fatah-illah/wallet-risk-service/internal/testsupport"
 )
 
@@ -53,8 +56,8 @@ func TestMigrationsApplyFromEmpty(t *testing.T) {
 	if err := db.owner.QueryRow(t.Context(), "SELECT max(version_id) FROM goose_db_version").Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 3 {
-		t.Errorf("schema version = %d, want 3", version)
+	if version != 4 {
+		t.Errorf("schema version = %d, want 4", version)
 	}
 
 	for _, table := range []string{"processed_events", "alerts", "wallet_activity"} {
@@ -278,5 +281,52 @@ func TestPingIsTheReadinessCheck(t *testing.T) {
 
 	if _, err := Open(t.Context(), down, discardLogger()); err == nil {
 		t.Error("Open succeeded with the server unreachable")
+	}
+}
+
+func TestPruneActivityDeletesOnlyRowsOlderThanTheRetention(t *testing.T) {
+	d := newDB(t)
+	events := NewEvents(d.open(t), rules.DefaultConfig())
+	now := time.Now().UTC()
+
+	old := event.Event{ID: "01a23800-0000-7000-8000-000000000001", Type: event.TypeTopUpCompleted, OccurredAt: now.Add(-25 * time.Hour),
+		WalletID: "01a1f3e0-5a2c-7d41-8b6e-3c9f0a7d2e55", TopUp: &event.TopUp{TopUpID: "01a23900-0000-7000-8000-000000000001", WalletID: "01a1f3e0-5a2c-7d41-8b6e-3c9f0a7d2e55", Amount: 1}}
+	recent := old
+	recent.ID, recent.OccurredAt = "01a23800-0000-7000-8000-000000000002", now.Add(-23*time.Hour)
+	for _, ev := range []event.Event{old, recent} {
+		if _, err := events.Record(t.Context(), ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	n, err := events.PruneActivity(t.Context(), 24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Errorf("deleted %d rows, want 1", n)
+	}
+	var left []string
+	rows, err := d.owner.Query(t.Context(), "SELECT event_id::text FROM wallet_activity")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		left = append(left, id)
+	}
+	if len(left) != 1 || left[0] != recent.ID {
+		t.Errorf("rows left = %v, want only %s", left, recent.ID)
+	}
+	// processed_events is never pruned.
+	var processed int
+	if err := d.owner.QueryRow(t.Context(), "SELECT count(*) FROM processed_events").Scan(&processed); err != nil {
+		t.Fatal(err)
+	}
+	if processed != 2 {
+		t.Errorf("processed_events = %d, want 2", processed)
 	}
 }

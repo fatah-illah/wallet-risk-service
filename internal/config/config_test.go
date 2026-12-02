@@ -8,6 +8,9 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/fatah-illah/wallet-risk-service/internal/rules"
 )
 
 // Test fixtures, not real credentials.
@@ -48,7 +51,9 @@ func TestLoadValid(t *testing.T) {
 					OwnerUser: "walletrisk", OwnerPassword: NewSecret(ownerPassword),
 					AppUser: "walletrisk_app", AppPassword: NewSecret(appPassword),
 				},
-				KafkaBrokers: []string{"localhost:9092"},
+				KafkaBrokers:      []string{"localhost:9092"},
+				Rules:             rules.DefaultConfig(),
+				ActivityRetention: 24 * time.Hour,
 			},
 		},
 		{
@@ -62,6 +67,13 @@ func TestLoadValid(t *testing.T) {
 				"POSTGRES_USER":     "owner",
 				"POSTGRES_APP_USER": "app",
 				"KAFKA_BROKERS":     "kafka-1:9092, kafka-2:19092",
+
+				"RULE_LARGE_TRANSFER_MIN_AMOUNT": "5000000",
+				"RULE_VELOCITY_MIN_TRANSFERS":    "3",
+				"RULE_VELOCITY_WINDOW":           "90s",
+				"RULE_TOPUP_DRAIN_PERCENT":       "100",
+				"RULE_TOPUP_DRAIN_WINDOW":        "1h",
+				"ACTIVITY_RETENTION":             "1h",
 			},
 			want: Config{
 				HTTPPort: 9000,
@@ -72,6 +84,15 @@ func TestLoadValid(t *testing.T) {
 					AppUser: "app", AppPassword: NewSecret(appPassword),
 				},
 				KafkaBrokers: []string{"kafka-1:9092", "kafka-2:19092"},
+				Rules: rules.Config{
+					LargeTransferMinAmount: 5_000_000,
+					VelocityMinTransfers:   3,
+					VelocityWindow:         90 * time.Second,
+					DrainPercent:           100,
+					DrainWindow:            time.Hour,
+				},
+				// Equal to the longest window is allowed.
+				ActivityRetention: time.Hour,
 			},
 		},
 		{
@@ -85,7 +106,9 @@ func TestLoadValid(t *testing.T) {
 					OwnerUser: "walletrisk", OwnerPassword: NewSecret(ownerPassword),
 					AppUser: "walletrisk_app", AppPassword: NewSecret(appPassword),
 				},
-				KafkaBrokers: []string{"localhost:9092"},
+				KafkaBrokers:      []string{"localhost:9092"},
+				Rules:             rules.DefaultConfig(),
+				ActivityRetention: 24 * time.Hour,
 			},
 		},
 	}
@@ -185,6 +208,64 @@ func TestLoadInvalid(t *testing.T) {
 			name:     "KAFKA_BROKERS port out of range",
 			env:      map[string]string{"KAFKA_BROKERS": "kafka:99999"},
 			wantVars: []string{"KAFKA_BROKERS"},
+		},
+		{
+			name:     "large-transfer threshold 0",
+			env:      map[string]string{"RULE_LARGE_TRANSFER_MIN_AMOUNT": "0"},
+			wantVars: []string{"RULE_LARGE_TRANSFER_MIN_AMOUNT"},
+		},
+		{
+			name:     "large-transfer threshold as a decimal",
+			env:      map[string]string{"RULE_LARGE_TRANSFER_MIN_AMOUNT": "1e7"},
+			wantVars: []string{"RULE_LARGE_TRANSFER_MIN_AMOUNT"},
+			leaked:   []string{"1e7"},
+		},
+		{
+			name:     "velocity count 1",
+			env:      map[string]string{"RULE_VELOCITY_MIN_TRANSFERS": "1"},
+			wantVars: []string{"RULE_VELOCITY_MIN_TRANSFERS"},
+		},
+		{
+			name:     "velocity count over 50",
+			env:      map[string]string{"RULE_VELOCITY_MIN_TRANSFERS": "51"},
+			wantVars: []string{"RULE_VELOCITY_MIN_TRANSFERS"},
+		},
+		{
+			name:     "velocity window without a unit",
+			env:      map[string]string{"RULE_VELOCITY_WINDOW": "600"},
+			wantVars: []string{"RULE_VELOCITY_WINDOW"},
+		},
+		{
+			name:     "drain window negative",
+			env:      map[string]string{"RULE_TOPUP_DRAIN_WINDOW": "-15m"},
+			wantVars: []string{"RULE_TOPUP_DRAIN_WINDOW"},
+			leaked:   []string{"-15m"},
+		},
+		{
+			name:     "drain percent over 100",
+			env:      map[string]string{"RULE_TOPUP_DRAIN_PERCENT": "101"},
+			wantVars: []string{"RULE_TOPUP_DRAIN_PERCENT"},
+		},
+		{
+			name:     "drain percent 0",
+			env:      map[string]string{"RULE_TOPUP_DRAIN_PERCENT": "0"},
+			wantVars: []string{"RULE_TOPUP_DRAIN_PERCENT"},
+		},
+		{
+			name:     "retention shorter than the default drain window",
+			env:      map[string]string{"ACTIVITY_RETENTION": "14m"},
+			wantVars: []string{"ACTIVITY_RETENTION"},
+		},
+		{
+			name:     "retention shorter than a configured velocity window",
+			env:      map[string]string{"RULE_VELOCITY_WINDOW": "2h", "ACTIVITY_RETENTION": "90m"},
+			wantVars: []string{"ACTIVITY_RETENTION"},
+		},
+		{
+			name:     "retention not a duration",
+			env:      map[string]string{"ACTIVITY_RETENTION": "one day"},
+			wantVars: []string{"ACTIVITY_RETENTION"},
+			leaked:   []string{"one day"},
 		},
 		{
 			name:     "app user equals owner",

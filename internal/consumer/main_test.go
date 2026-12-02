@@ -18,6 +18,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
 
+	"github.com/fatah-illah/wallet-risk-service/internal/rules"
 	"github.com/fatah-illah/wallet-risk-service/internal/store"
 	"github.com/fatah-illah/wallet-risk-service/internal/testsupport"
 )
@@ -92,7 +93,7 @@ func newFixture(t *testing.T) fixture {
 		t.Fatalf("store.Open: %v", err)
 	}
 	t.Cleanup(pool.Close)
-	f.pool, f.events = pool, store.NewEvents(pool)
+	f.pool, f.events = pool, store.NewEvents(pool, rules.DefaultConfig())
 	return f
 }
 

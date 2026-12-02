@@ -13,6 +13,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 
 	"github.com/fatah-illah/wallet-risk-service/internal/event"
+	"github.com/fatah-illah/wallet-risk-service/internal/store"
 )
 
 // Fixed names (docs/PLAN.md, "Topics").
@@ -28,10 +29,10 @@ const (
 	commitTimeout = 5 * time.Second
 )
 
-// Store records one valid event in one database transaction. It returns false, having written
-// nothing, if the event was already recorded. *store.Events implements it; tests wrap it.
+// Store records one valid event, and the alerts it raises, in one database transaction. A
+// duplicate eventId writes nothing. *store.Events implements it; tests wrap it.
 type Store interface {
-	Record(ctx context.Context, ev event.Event) (inserted bool, err error)
+	Record(ctx context.Context, ev event.Event) (store.Result, error)
 }
 
 // Config names the brokers, topic and consumer group.
@@ -47,6 +48,7 @@ type Stats struct {
 	Duplicate          int64 // an eventId already recorded: skipped
 	SkippedUnknownType int64 // an unknown eventType: recorded and skipped
 	Invalid            int64 // a poison message: logged and skipped (the DLQ comes in B7)
+	Alerts             int64 // alerts raised, over all rules
 }
 
 // Consumer is one member of the consumer group.
@@ -55,7 +57,7 @@ type Consumer struct {
 	store  Store
 	log    *slog.Logger
 
-	processed, duplicate, unknownType, invalid atomic.Int64
+	processed, duplicate, unknownType, invalid, alerts atomic.Int64
 }
 
 // New creates the Kafka client. It does not contact the brokers until Run or Ping.
@@ -90,6 +92,7 @@ func (c *Consumer) Stats() Stats {
 		Duplicate:          c.duplicate.Load(),
 		SkippedUnknownType: c.unknownType.Load(),
 		Invalid:            c.invalid.Load(),
+		Alerts:             c.alerts.Load(),
 	}
 }
 
@@ -159,13 +162,17 @@ func (c *Consumer) handle(ctx context.Context, r *kgo.Record) error {
 	// The transaction runs to completion even if shutdown starts meanwhile.
 	recCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordTimeout)
 	defer cancel()
-	inserted, err := c.store.Record(recCtx, ev)
+	res, err := c.store.Record(recCtx, ev)
 	if err != nil {
 		return fmt.Errorf("record event %s (partition %d, offset %d): %w", ev.ID, r.Partition, r.Offset, err)
 	}
+	for _, rule := range res.Alerts {
+		c.alerts.Add(1)
+		log.Info("alert raised", "rule", rule, "walletId", ev.WalletID)
+	}
 
 	switch {
-	case !inserted:
+	case res.Duplicate:
 		c.duplicate.Add(1)
 		log.Debug("duplicate event skipped")
 	case ev.Transfer == nil && ev.TopUp == nil:
