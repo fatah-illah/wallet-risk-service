@@ -84,12 +84,40 @@ ledger_sql() { sql ledger-postgres walletledger walletledger "$1"; }
 
 kafka() { docker compose exec -T kafka "/opt/kafka/bin/$1" --bootstrap-server kafka:9092 "${@:2}"; }
 
-# broker_lag -> the group's total lag on the topic, or "?" while a partition with records has no
-# committed offset yet
+# partition_lags -> LAGS: one line per partition of the topic, "PARTITION END COMMITTED LAG".
+# COMMITTED is the group's committed offset, or "-" if it has none (a fresh group, or a partition
+# missing from the describe output). LAG is END - COMMITTED, or, with no committed offset,
+# END - EARLIEST: a new group starts at the earliest record still in the log, so an empty
+# partition (end offset 0) or one with nothing left to read counts as 0, and real records still
+# count. Empty if the offsets can't be read.
+partition_lags() {
+  kafka kafka-get-offsets.sh --topic "$TOPIC" --time latest >"$WORK/end" 2>/dev/null || : >"$WORK/end"
+  kafka kafka-get-offsets.sh --topic "$TOPIC" --time earliest >"$WORK/earliest" 2>/dev/null || : >"$WORK/earliest"
+  { kafka kafka-consumer-groups.sh --describe --group "$GROUP" 2>/dev/null || true; } >"$WORK/group"
+  LAGS=$(awk -v t="$TOPIC" '
+    FILENAME == ARGV[1] { n = split($0, a, ":"); if (n == 3) end[a[2]] = a[3]; next }
+    FILENAME == ARGV[2] { n = split($0, a, ":"); if (n == 3) first[a[2]] = a[3]; next }
+    $2 == t && $4 ~ /^[0-9]+$/ { committed[$3] = $4 }
+    END {
+      for (p in end) {
+        c = (p in committed) ? committed[p] : "-"
+        from = (c == "-") ? ((p in first) ? first[p] : 0) : c
+        printf "%d %d %s %d\n", p, end[p], c, end[p] - from
+      }
+    }' "$WORK/end" "$WORK/earliest" "$WORK/group" | sort -n)
+}
+
+# broker_lag -> the group's total lag on the topic from LAGS (call partition_lags first), or "?"
+# when the offsets could not be read
 broker_lag() {
-  { kafka kafka-consumer-groups.sh --describe --group "$GROUP" 2>/dev/null || true; } | awk -v t="$TOPIC" '
-    $2 == t { n++; if ($6 == "-") { if ($5 != "0") bad = 1 } else s += $6 }
-    END { if (bad || n == 0) print "?"; else print s }'
+  [[ -n $LAGS ]] || { echo "?"; return; }
+  awk '{ s += $4 } END { print s + 0 }' <<<"$LAGS"
+}
+
+# lag_details -> "p0 end 12 committed 12 lag 0; p1 ..." from LAGS
+lag_details() {
+  [[ -n $LAGS ]] || { echo "partition offsets not available"; return; }
+  awk '{ printf "%sp%s end %s committed %s lag %s", (NR > 1 ? "; " : ""), $1, $2, $3, $4 } END { print "" }' <<<"$LAGS"
 }
 
 dlq_records() { # records ever written to the DLQ (sum of its partitions' end offsets)
@@ -118,9 +146,11 @@ ledger_ready() { curl -sf --max-time 5 "$LEDGER_URL/actuator/health/readiness" >
 drained() {
   local unpublished lag mlag=""
   unpublished=$(ledger_sql "SELECT count(*) FROM outbox_events WHERE published_at IS NULL")
+  partition_lags
   lag=$(broker_lag)
   if load_metrics; then mlag=$(metric_sum wallet_risk_consumer_lag_records); fi
-  STATUS="-" BODY="unpublished outbox rows: $unpublished, broker lag: $lag, consumer_lag_records: ${mlag:-not reported yet}"
+  STATUS="-" BODY="unpublished outbox rows: $unpublished, broker lag: $lag, consumer_lag_records: ${mlag:-not reported yet}
+  per partition: $(lag_details)"
   [[ $unpublished == 0 && $lag == 0 && $mlag == 0 ]]
 }
 
