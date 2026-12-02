@@ -1,0 +1,40 @@
+{
+  "name": "wallet-risk-service",
+  "image": "mcr.microsoft.com/devcontainers/go:2.3.7-1.27-bookworm",
+  "features": {
+    "ghcr.io/devcontainers/features/docker-in-docker:4.1.3": {}
+  },
+  "hostRequirements": {
+    "cpus": 2,
+    "memory": "8gb",
+    "storage": "32gb"
+  },
+  "containerEnv": {
+    "COMPOSE_FILE": "compose.yaml:compose.e2e.yaml"
+  },
+  "postCreateCommand": "bash .devcontainer/create-env.sh",
+  "postStartCommand": "bash .devcontainer/start-stack.sh",
+  "forwardPorts": [8080, 8081],
+  "portsAttributes": {
+    "8080": {
+      "label": "Ledger API (opens Swagger UI)",
+      "onAutoForward": "openBrowser"
+    },
+    "8081": {
+      "label": "Risk alerts API (/api/v1/alerts, /metrics)",
+      "onAutoForward": "notify"
+    },
+    "5432": {
+      "label": "PostgreSQL (not forwarded)",
+      "onAutoForward": "ignore"
+    },
+    "9092": {
+      "label": "Kafka (not forwarded)",
+      "onAutoForward": "ignore"
+    },
+    "9093": {
+      "label": "Kafka controller (not forwarded)",
+      "onAutoForward": "ignore"
+    }
+  }
+}
