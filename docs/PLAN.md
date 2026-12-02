@@ -93,8 +93,9 @@ wallet-ledger-api                         wallet-risk-service
 ```
 
 - **Module:** `github.com/fatah-illah/wallet-risk-service`, one binary in `cmd/wallet-risk-service`,
-  packages under `internal/` by concern: `config`, `event` (decode/validate the contract),
-  `consumer`, `rules`, `store`, `api`, `metrics`.
+  packages under `internal/` by concern: `config`, `httpserver` (server, timeouts, request ids,
+  health endpoints), `event` (decode/validate the contract), `consumer`, `rules`, `store`, `api`,
+  `metrics`.
 - **Stack:** franz-go, pgx v5, goose (embedded migrations), `log/slog` JSON logs,
   `prometheus/client_golang`, standard library `net/http`.
 
@@ -159,8 +160,8 @@ need A1 and A2 merged, since they run the real ledger.
 |---|---|---|
 | B1 | `docs/PLAN.md`, `docs/events.md`, `.gitignore` | Read both docs; `git status` shows `.idea/` is ignored |
 | B2 | Go module skeleton, Dockerfile, GitHub Actions CI (gofmt, vet, golangci-lint, `go test -race`, govulncheck, private-key scan; Actions pinned by SHA) | `go build ./...`, `go test ./...`; push a branch → green; a file containing `BEGIN PRIVATE KEY` → red |
-| B3 | Config from env (fail fast on missing or invalid values, secrets redacted), `slog` JSON logging, `X-Request-Id`, `/healthz` and `/readyz` | Missing DB password → startup error without the value; `curl :8081/healthz` → 200 |
-| B4 | Postgres `18.7-alpine` in compose, goose migrations as owner, least-privilege app role, Testcontainers base test, same-image-tag check, `.env.example` | Tables exist; the app role can't `UPDATE`/`DELETE` `alerts` or `processed_events`; tests green |
+| B3 | Config from env (fail fast on missing or invalid values, secrets redacted), `.env.example`, `slog` JSON logging, `X-Request-Id`, `/healthz` and `/readyz` with pluggable readiness checks, Dockerfile `HEALTHCHECK` on `/readyz` | Missing DB password → startup error without the value; `curl :8081/healthz` → 200; the redaction test fails if any redaction path is removed |
+| B4 | Postgres `18.7-alpine` in compose, goose migrations as owner, least-privilege app role, Testcontainers base test, same-image-tag check, DB readiness check | Tables exist; the app role can't `UPDATE`/`DELETE` `alerts` or `processed_events`; tests green |
 | B5 | Kafka in compose + `kafka-init`; consumer: decode/validate per events.md, `processed_events` dedup in the same transaction, offset committed after the DB commit | Publishing the same event twice → one `processed_events` row; unknown `eventType` → skipped and counted |
 | B6 | Rules as pure functions (LARGE_TRANSFER, VELOCITY, TOPUP_THEN_DRAIN), `wallet_activity`, repeat-alert limits, pruning job | Table tests for each rule, including out-of-order `occurredAt`; a burst of 20 transfers → one VELOCITY alert |
 | B7 | Retry with backoff, partition pause/resume, readiness while retrying, DLQ for poison messages | Invalid JSON → DLQ with headers, no retries; DB stopped → no DLQ writes, `/readyz` 503, processing resumes when the DB returns |
