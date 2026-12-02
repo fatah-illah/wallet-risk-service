@@ -1,0 +1,33 @@
+# Build output
+/bin/
+/dist/
+*.exe
+*.test
+*.out
+coverage.*
+
+# Go workspace (local only)
+go.work
+go.work.sum
+
+# IDE
+.idea/
+*.iml
+.vscode/
+*.swp
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Secrets — never commit. Only .env.example (blank values) is tracked.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+# JetBrains HTTP Client secrets
+http-client.private.env.json
+
+# Logs
+*.log
