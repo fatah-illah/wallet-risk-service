@@ -10,9 +10,11 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/fatah-illah/wallet-risk-service/internal/api"
 	"github.com/fatah-illah/wallet-risk-service/internal/config"
 	"github.com/fatah-illah/wallet-risk-service/internal/consumer"
 	"github.com/fatah-illah/wallet-risk-service/internal/httpserver"
+	"github.com/fatah-illah/wallet-risk-service/internal/metrics"
 	"github.com/fatah-illah/wallet-risk-service/internal/store"
 )
 
@@ -41,13 +43,14 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	}
 	defer pool.Close()
 
+	m := metrics.New(true)
 	events := store.NewEvents(pool, cfg.Rules)
 	cons, err := consumer.New(consumer.Config{
 		Brokers:  cfg.KafkaBrokers,
 		Topic:    consumer.Topic,
 		DLQTopic: consumer.DLQTopic,
 		Group:    consumer.Group,
-	}, events, log)
+	}, events, m, log)
 	if err != nil {
 		_ = ln.Close()
 		return err
@@ -81,7 +84,12 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 		cancel()
 	}()
 
-	serveErr := serve(ctx, httpserver.New(addr, log, checks), ln, log)
+	srv := httpserver.New(addr, log, httpserver.Options{
+		Checks:  checks,
+		Routes:  api.Routes(store.NewAlerts(pool), log),
+		Metrics: m,
+	})
+	serveErr := serve(ctx, srv, ln, log)
 	cancel()
 	if err := <-consumerErr; err != nil {
 		return errors.Join(fmt.Errorf("consumer: %w", err), serveErr)

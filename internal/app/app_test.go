@@ -36,7 +36,7 @@ func TestServeAnswersThenShutsDownWhenContextIsCancelled(t *testing.T) {
 		t.Fatal(err)
 	}
 	log := discardLogger()
-	srv := httpserver.New(ln.Addr().String(), log, nil)
+	srv := httpserver.New(ln.Addr().String(), log, httpserver.Options{})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)

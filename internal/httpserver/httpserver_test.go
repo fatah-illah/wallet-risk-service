@@ -160,7 +160,7 @@ func TestHealthEndpoints(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			h := NewHandler(discardLogger(), tt.checks)
+			h := NewHandler(discardLogger(), Options{Checks: tt.checks})
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, tt.path, nil))
 
@@ -188,7 +188,7 @@ func TestHealthEndpoints(t *testing.T) {
 	}
 
 	t.Run("readyz times out a hanging check", func(t *testing.T) {
-		h := NewHandler(discardLogger(), []ReadinessCheck{{"kafka", hangs}})
+		h := NewHandler(discardLogger(), Options{Checks: []ReadinessCheck{{"kafka", hangs}}})
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/readyz", nil))
 		if rec.Code != http.StatusServiceUnavailable {
@@ -198,7 +198,7 @@ func TestHealthEndpoints(t *testing.T) {
 
 	t.Run("readyz logs the internal error with the request id", func(t *testing.T) {
 		var logs bytes.Buffer
-		h := NewHandler(slog.New(slog.NewJSONHandler(&logs, nil)), []ReadinessCheck{{"postgres", fails}})
+		h := NewHandler(slog.New(slog.NewJSONHandler(&logs, nil)), Options{Checks: []ReadinessCheck{{"postgres", fails}}})
 		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/readyz", nil)
 		req.Header.Set(RequestIDHeader, "probe-1")
 		h.ServeHTTP(httptest.NewRecorder(), req)
@@ -209,7 +209,7 @@ func TestHealthEndpoints(t *testing.T) {
 
 	t.Run("wrong method is rejected", func(t *testing.T) {
 		rec := httptest.NewRecorder()
-		NewHandler(discardLogger(), nil).ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/healthz", nil))
+		NewHandler(discardLogger(), Options{}).ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/healthz", nil))
 		if rec.Code != http.StatusMethodNotAllowed {
 			t.Errorf("POST /healthz = %d, want 405", rec.Code)
 		}

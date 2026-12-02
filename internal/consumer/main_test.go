@@ -18,6 +18,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
 
+	"github.com/fatah-illah/wallet-risk-service/internal/metrics"
 	"github.com/fatah-illah/wallet-risk-service/internal/rules"
 	"github.com/fatah-illah/wallet-risk-service/internal/store"
 	"github.com/fatah-illah/wallet-risk-service/internal/testsupport"
@@ -173,8 +174,9 @@ func (f fixture) produce(t *testing.T, key string, value []byte) *kgo.Record {
 // running is a consumer started in the background.
 type running struct {
 	*Consumer
-	cancel context.CancelFunc
-	done   chan error
+	metrics *metrics.Metrics
+	cancel  context.CancelFunc
+	done    chan error
 }
 
 // start runs a consumer of the fixture's topics and group with the given store. Retries are fast
@@ -188,12 +190,13 @@ func (f fixture) start(t *testing.T, s Store, opts ...func(*Config)) *running {
 	for _, o := range opts {
 		o(&cfg)
 	}
-	c, err := New(cfg, s, discardLogger())
+	m := metrics.New(false)
+	c, err := New(cfg, s, m, discardLogger())
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	r := &running{Consumer: c, cancel: cancel, done: make(chan error, 1)}
+	r := &running{Consumer: c, metrics: m, cancel: cancel, done: make(chan error, 1)}
 	go func() { r.done <- c.Run(ctx) }()
 	t.Cleanup(func() {
 		cancel()

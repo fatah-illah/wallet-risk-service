@@ -10,6 +10,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 
 	"github.com/fatah-illah/wallet-risk-service/internal/event"
+	"github.com/fatah-illah/wallet-risk-service/internal/metrics"
 	"github.com/fatah-illah/wallet-risk-service/internal/store"
 )
 
@@ -92,6 +93,14 @@ func (w *worker) run() {
 // handle takes r to a final outcome: recorded, skipped as a duplicate, or written to the DLQ. It
 // returns false only if the worker was stopped first, in which case r must not be committed.
 func (w *worker) handle(r *kgo.Record) bool {
+	start := time.Now()
+	done := func(ok bool) bool {
+		if ok {
+			w.c.metrics.EventProcessing.Observe(time.Since(start).Seconds())
+		}
+		return ok
+	}
+
 	ev, err := event.Decode(r.Key, r.Value)
 	if err != nil {
 		var ie *event.InvalidError
@@ -99,10 +108,9 @@ func (w *worker) handle(r *kgo.Record) bool {
 		if errors.As(err, &ie) {
 			code = ie.Code
 		}
-		w.c.invalid.Add(1)
 		// The reason names the field and the rule; the value itself is never logged.
 		w.c.log.Warn("poison message", "partition", r.Partition, "offset", r.Offset, "code", code, "reason", err.Error())
-		return w.deadLetter(r, classPoison, code, 1)
+		return done(w.deadLetter(r, classPoison, code, 1))
 	}
 	log := w.c.log.With("eventId", ev.ID, "eventType", ev.Type, "partition", r.Partition, "offset", r.Offset)
 
@@ -112,7 +120,7 @@ func (w *worker) handle(r *kgo.Record) bool {
 		if err == nil {
 			w.recovered()
 			w.count(res, ev, log)
-			return true
+			return done(true)
 		}
 
 		class := w.classify(err)
@@ -120,7 +128,7 @@ func (w *worker) handle(r *kgo.Record) bool {
 			processingFailures++
 			if processingFailures >= w.c.cfg.ProcessingAttempts {
 				log.Error("processing failed on every attempt; sending to the DLQ", "attempts", processingFailures, "error", err)
-				return w.deadLetter(r, classProcessing, store.ErrorCode(err), processingFailures)
+				return done(w.deadLetter(r, classProcessing, store.ErrorCode(err), processingFailures))
 			}
 		}
 		log.Warn("record failed; retrying", "class", class, "attempt", attempt, "error", err)
@@ -128,6 +136,14 @@ func (w *worker) handle(r *kgo.Record) bool {
 			return false
 		}
 	}
+}
+
+// retryClass is the class label of a retry.
+func retryClass(infra bool) string {
+	if infra {
+		return metrics.RetryInfrastructure
+	}
+	return metrics.RetryProcessing
 }
 
 // record runs one database transaction. It is not cut short by shutdown: a transaction that has
@@ -154,18 +170,19 @@ func (w *worker) classify(err error) string {
 
 func (w *worker) count(res store.Result, ev event.Event, log *slog.Logger) {
 	for _, rule := range res.Alerts {
-		w.c.alerts.Add(1)
+		w.c.metrics.AlertsRaised.WithLabelValues(rule).Inc()
 		log.Info("alert raised", "rule", rule, "walletId", ev.WalletID)
 	}
+	eventType := metrics.EventType(ev.Type)
 	switch {
 	case res.Duplicate:
-		w.c.duplicate.Add(1)
+		w.c.metrics.EventsProcessed.WithLabelValues(eventType, metrics.ResultDuplicate).Inc()
 		log.Debug("duplicate event skipped")
 	case ev.Transfer == nil && ev.TopUp == nil:
-		w.c.unknownType.Add(1)
+		w.c.metrics.EventsProcessed.WithLabelValues(eventType, metrics.ResultUnknownType).Inc()
 		log.Info("unknown event type recorded and skipped")
 	default:
-		w.c.processed.Add(1)
+		w.c.metrics.EventsProcessed.WithLabelValues(eventType, metrics.ResultRecorded).Inc()
 		log.Debug("event processed")
 	}
 }
@@ -192,7 +209,7 @@ func (w *worker) deadLetter(r *kgo.Record, class, code string, attempts int) boo
 		cancel()
 		if err == nil {
 			w.recovered()
-			w.c.dlq.Add(1)
+			w.c.metrics.DLQWrites.WithLabelValues(class, code).Inc()
 			w.c.log.Warn("sent to the DLQ", "partition", r.Partition, "offset", r.Offset, "class", class, "code", code, "attempts", attempts)
 			return true
 		}
@@ -206,9 +223,10 @@ func (w *worker) deadLetter(r *kgo.Record, class, code string, attempts int) boo
 // wait pauses the partition and sleeps before retry number attempt. An infrastructure wait also
 // makes the consumer not ready. It returns false, at once, if the worker is stopped meanwhile.
 func (w *worker) wait(attempt int, infra bool) bool {
-	w.c.retries.Add(1)
+	w.c.metrics.Retries.WithLabelValues(retryClass(infra)).Inc()
 	if !w.paused {
 		w.c.client.PauseFetchPartitions(map[string][]int32{w.c.cfg.Topic: {w.partition}})
+		w.c.metrics.PartitionsPaused.Inc()
 		w.paused = true
 	}
 	w.setInfra(infra)
@@ -227,6 +245,7 @@ func (w *worker) wait(attempt int, infra bool) bool {
 func (w *worker) recovered() {
 	if w.paused {
 		w.c.client.ResumeFetchPartitions(map[string][]int32{w.c.cfg.Topic: {w.partition}})
+		w.c.metrics.PartitionsPaused.Dec()
 		w.paused = false
 	}
 	w.setInfra(false)

@@ -16,9 +16,12 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
 
 	"github.com/fatah-illah/wallet-risk-service/internal/event"
+	"github.com/fatah-illah/wallet-risk-service/internal/metrics"
 	"github.com/fatah-illah/wallet-risk-service/internal/store"
 )
 
@@ -34,6 +37,7 @@ const (
 	DefaultRetryBase          = 100 * time.Millisecond
 	DefaultRetryMax           = 30 * time.Second
 	DefaultProcessingAttempts = 5
+	DefaultLagInterval        = 15 * time.Second
 )
 
 // Bounds for work that must finish although shutdown or a rebalance has started.
@@ -67,9 +71,12 @@ type Config struct {
 	RetryBase          time.Duration
 	RetryMax           time.Duration
 	ProcessingAttempts int
+	// LagInterval is how often the consumer lag metric is refreshed.
+	LagInterval time.Duration
 }
 
-// Stats counts records by outcome since the consumer started.
+// Stats counts records by outcome since the consumer started. It is read from the metrics, which
+// are the only count.
 type Stats struct {
 	Processed          int64 // a known event, recorded for the first time
 	Duplicate          int64 // an eventId already recorded: skipped
@@ -82,10 +89,11 @@ type Stats struct {
 
 // Consumer is one member of the consumer group.
 type Consumer struct {
-	cfg    Config
-	client *kgo.Client
-	store  Store
-	log    *slog.Logger
+	cfg     Config
+	client  *kgo.Client
+	store   Store
+	metrics *metrics.Metrics
+	log     *slog.Logger
 
 	mu      sync.Mutex
 	workers map[int32]*worker
@@ -93,13 +101,11 @@ type Consumer struct {
 	// infraRetrying counts the partitions waiting out an infrastructure error; Ready fails while
 	// it is above zero.
 	infraRetrying atomic.Int64
-
-	processed, duplicate, unknownType, invalid, alerts, retries, dlq atomic.Int64
 }
 
 // New creates the Kafka client, which consumes the topic and produces to the DLQ. It does not
-// contact the brokers until Run or Ping.
-func New(cfg Config, s Store, log *slog.Logger) (*Consumer, error) {
+// contact the brokers until Run or Ping. The consumer records its counts in m.
+func New(cfg Config, s Store, m *metrics.Metrics, log *slog.Logger) (*Consumer, error) {
 	if cfg.RetryBase <= 0 {
 		cfg.RetryBase = DefaultRetryBase
 	}
@@ -109,7 +115,10 @@ func New(cfg Config, s Store, log *slog.Logger) (*Consumer, error) {
 	if cfg.ProcessingAttempts <= 0 {
 		cfg.ProcessingAttempts = DefaultProcessingAttempts
 	}
-	c := &Consumer{cfg: cfg, store: s, log: log, workers: map[int32]*worker{}}
+	if cfg.LagInterval <= 0 {
+		cfg.LagInterval = DefaultLagInterval
+	}
+	c := &Consumer{cfg: cfg, store: s, metrics: m, log: log, workers: map[int32]*worker{}}
 
 	client, err := kgo.NewClient(
 		kgo.SeedBrokers(cfg.Brokers...),
@@ -151,14 +160,46 @@ func (c *Consumer) Ready(context.Context) error {
 
 // Stats returns the current counts.
 func (c *Consumer) Stats() Stats {
+	sum := func(col prometheus.Collector, match map[string]string) int64 {
+		return int64(metrics.Sum(col, match))
+	}
+	m := c.metrics
 	return Stats{
-		Processed:          c.processed.Load(),
-		Duplicate:          c.duplicate.Load(),
-		SkippedUnknownType: c.unknownType.Load(),
-		Invalid:            c.invalid.Load(),
-		Alerts:             c.alerts.Load(),
-		Retries:            c.retries.Load(),
-		DLQ:                c.dlq.Load(),
+		Processed:          sum(m.EventsProcessed, map[string]string{"result": metrics.ResultRecorded}),
+		Duplicate:          sum(m.EventsProcessed, map[string]string{"result": metrics.ResultDuplicate}),
+		SkippedUnknownType: sum(m.EventsProcessed, map[string]string{"result": metrics.ResultUnknownType}),
+		Invalid:            sum(m.DLQWrites, map[string]string{"class": classPoison}),
+		Alerts:             sum(m.AlertsRaised, nil),
+		Retries:            sum(m.Retries, nil),
+		DLQ:                sum(m.DLQWrites, nil),
+	}
+}
+
+// reportLag sets the consumer lag metric every LagInterval until ctx is cancelled: for each
+// partition of the topic, the records between the group's committed offset and the partition's
+// end. It is computed from the broker, so it keeps growing while partitions are paused.
+func (c *Consumer) reportLag(ctx context.Context) {
+	admin := kadm.NewClient(c.client)
+	ticker := time.NewTicker(c.cfg.LagInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		lagCtx, cancel := context.WithTimeout(ctx, c.cfg.LagInterval)
+		lags, err := admin.Lag(lagCtx, c.cfg.Group)
+		cancel()
+		group := lags[c.cfg.Group]
+		if err != nil || group.Error() != nil {
+			continue // kept as last seen; the next tick tries again
+		}
+		for partition, l := range group.Lag[c.cfg.Topic] {
+			if l.Err == nil {
+				c.metrics.ConsumerLag.WithLabelValues(metrics.Partition(partition)).Set(float64(l.Lag))
+			}
+		}
 	}
 }
 
@@ -167,6 +208,7 @@ func (c *Consumer) Stats() Stats {
 // group. It returns nil after a clean shutdown.
 func (c *Consumer) Run(ctx context.Context) error {
 	defer c.shutdown(ctx)
+	go c.reportLag(ctx)
 
 	for {
 		fetches := c.client.PollFetches(ctx)
