@@ -1,0 +1,5 @@
+]1341;command_started;command=6563686f202223204578616d706c65205555494473202877616c6c6574206964732920696e20646f637320616e642074657374732c206e6f74207365637265747322# Example UUIDs (wallet ids) in docs and tests, not secrets
+ce4e7ec23d75ffafa6dd5a6e2e6a2bc2399986de:README.md:generic-api-key:198
+be9f3279ee1879ec984d7d6503cd1aa7a512a2de:internal/event/event_test.go:generic-api-key:304
+9834bfc0859f4f847e965cc9056576203dd6482d:docs/events.md:generic-api-key:86
+9834bfc0859f4f847e965cc9056576203dd6482d:docs/events.md:generic-api-key:113
