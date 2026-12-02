@@ -1,0 +1,50 @@
+version: "2"
+
+linters:
+  # Only the linters listed here run; a golangci-lint upgrade never adds new ones silently.
+  default: none
+  enable:
+    # Unchecked errors, including failed type assertions.
+    - errcheck
+    # The go vet analyzers (printf, copylocks, lostcancel, ...).
+    - govet
+    # staticcheck, gosimple and stylecheck: bugs, simplifications, deprecated APIs.
+    - staticcheck
+    # Unused functions, types, fields and constants.
+    - unused
+    # Assignments that are never read.
+    - ineffassign
+    # errors.Is/As instead of == or type switches, so wrapped errors (e.g. a pgx unique
+    # violation inside fmt.Errorf("%w")) are still matched.
+    - errorlint
+    # Security checks: weak crypto, unsafe file permissions, integer overflow on conversions
+    # (amounts are int64).
+    - gosec
+    # HTTP response bodies that are not closed.
+    - bodyclose
+    # Outgoing HTTP requests and net calls without a context, which cannot be cancelled on shutdown.
+    - noctx
+    # Every //nolint names the linter and gives a reason.
+    - nolintlint
+  settings:
+    errcheck:
+      check-type-assertions: true
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+  exclusions:
+    # Keep the default exclusions for generated code only; nothing else is silenced.
+    generated: strict
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  settings:
+    goimports:
+      local-prefixes:
+        - github.com/fatah-illah/wallet-risk-service
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0

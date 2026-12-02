@@ -49,17 +49,19 @@ uses it, and recorded here with the date.
 
 | Component | Version | Notes |
 |---|---|---|
-| Go | verified in B2 | Latest stable release; `go` and `toolchain` lines in `go.mod` |
+| Go | **1.27.4** | Latest stable on `go.dev/dl/?mode=json` (verified 2026-12-02). `go 1.27.4` in `go.mod`; no `toolchain` line, since it would equal the `go` line and `go mod tidy` removes it |
 | franz-go (`github.com/twmb/franz-go`) | verified in B5 | Kafka client: pure Go (no cgo), manual offset commits, partition pause/resume |
 | pgx (`github.com/jackc/pgx/v5`) | verified in B4 | PostgreSQL driver and pool |
 | goose (`github.com/pressly/goose/v3`) | verified in B4 | Migrations, embedded in the binary |
 | `prometheus/client_golang` | verified in B8 | `/metrics` |
 | testcontainers-go | verified in B4 | Postgres and Kafka modules |
-| golangci-lint | verified in B2 | Run in CI |
-| govulncheck | verified in B2 | Run in CI |
+| golangci-lint | **v2.15.0** | proxy.golang.org + GitHub tag (verified 2026-12-02). Release binary built with go1.27.0 (checked with `go version -m`), so it accepts `go 1.27.4`. `make lint` runs it with `go run`; CI uses the release binary |
+| govulncheck (`golang.org/x/vuln`) | **v1.10.0** | proxy.golang.org (verified 2026-12-02); `make vuln` |
+| Go builder image | **`golang:1.27.4-alpine3.24`** | Docker Hub (verified 2026-12-02) |
+| Runtime image | **`alpine:3.24.4`** | Docker Hub, latest 3.24 patch (verified 2026-12-02). Alpine rather than scratch so the B3 healthcheck can use `wget` |
 | PostgreSQL | **`postgres:18.7-alpine`** | Same tag as wallet-ledger-api (verified there 2026-12-01); re-checked in B4 |
 | Kafka | `apache/kafka` (official image), verified in B5 | Single broker in KRaft mode |
-| GitHub Actions | verified in B2 | Full commit SHA + version comment |
+| GitHub Actions | `actions/checkout` **v7.0.1** `3d3c42e5aac5ba805825da76410c181273ba90b1`; `actions/setup-go` **v7.1.0** `d8cbb8045d7f43706b9177cceb36c1f91a6644d5`; `golangci/golangci-lint-action` **v9.3.0** `ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a` | `git ls-remote` (verified 2026-12-02). The golangci-lint-action tag is annotated, so the pinned SHA is the commit it points to (`v9.3.0^{}`), not the tag object |
 
 ### Why these libraries
 - **franz-go** over confluent-kafka-go: no cgo or librdkafka, so builds are static and CI
