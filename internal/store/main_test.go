@@ -8,7 +8,6 @@ import (
 	"io"
 	"log/slog"
 	"os"
-	"sync/atomic"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -22,10 +21,7 @@ import (
 
 // server is one PostgreSQL container shared by every test in the package. Each test gets its
 // own database and app role (newDB), so tests do not see each other's rows or passwords.
-var (
-	server *testsupport.Postgres
-	dbSeq  atomic.Int64
-)
+var server *testsupport.Postgres
 
 func TestMain(m *testing.M) {
 	flag.Parse()
@@ -56,28 +52,7 @@ type testDB struct {
 
 func newDB(t *testing.T) testDB {
 	t.Helper()
-	n := dbSeq.Add(1)
-	name := fmt.Sprintf("t%d", n)
-	cfg := config.Postgres{
-		Host:          server.Host,
-		Port:          server.Port,
-		DB:            testsupport.OwnerUser,
-		OwnerUser:     testsupport.OwnerUser,
-		OwnerPassword: config.NewSecret(testsupport.OwnerPassword),
-		AppUser:       name + "_app",
-		AppPassword:   config.NewSecret(fmt.Sprintf("app-pw-%d", n)),
-	}
-
-	admin, err := pgx.Connect(t.Context(), cfg.OwnerDSN().Reveal())
-	if err != nil {
-		t.Fatalf("connect as owner: %v", err)
-	}
-	defer func() { _ = admin.Close(context.Background()) }()
-	if _, err := admin.Exec(t.Context(), "CREATE DATABASE "+name); err != nil {
-		t.Fatalf("create database: %v", err)
-	}
-
-	cfg.DB = name
+	cfg := server.NewDatabase(t)
 	owner, err := pgxpool.New(t.Context(), cfg.OwnerDSN().Reveal())
 	if err != nil {
 		t.Fatalf("owner pool: %v", err)

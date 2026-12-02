@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -47,6 +48,7 @@ func TestLoadValid(t *testing.T) {
 					OwnerUser: "walletrisk", OwnerPassword: NewSecret(ownerPassword),
 					AppUser: "walletrisk_app", AppPassword: NewSecret(appPassword),
 				},
+				KafkaBrokers: []string{"localhost:9092"},
 			},
 		},
 		{
@@ -59,6 +61,7 @@ func TestLoadValid(t *testing.T) {
 				"POSTGRES_DB":       "risk",
 				"POSTGRES_USER":     "owner",
 				"POSTGRES_APP_USER": "app",
+				"KAFKA_BROKERS":     "kafka-1:9092, kafka-2:19092",
 			},
 			want: Config{
 				HTTPPort: 9000,
@@ -68,6 +71,7 @@ func TestLoadValid(t *testing.T) {
 					OwnerUser: "owner", OwnerPassword: NewSecret(ownerPassword),
 					AppUser: "app", AppPassword: NewSecret(appPassword),
 				},
+				KafkaBrokers: []string{"kafka-1:9092", "kafka-2:19092"},
 			},
 		},
 		{
@@ -81,6 +85,7 @@ func TestLoadValid(t *testing.T) {
 					OwnerUser: "walletrisk", OwnerPassword: NewSecret(ownerPassword),
 					AppUser: "walletrisk_app", AppPassword: NewSecret(appPassword),
 				},
+				KafkaBrokers: []string{"localhost:9092"},
 			},
 		},
 	}
@@ -90,7 +95,7 @@ func TestLoadValid(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Load: %v", err)
 			}
-			if got != tt.want {
+			if !reflect.DeepEqual(got, tt.want) {
 				t.Errorf("Load = %#v, want %#v (secrets compared by value: %t, %t)", got, tt.want,
 					got.Postgres.OwnerPassword.Reveal() == tt.want.Postgres.OwnerPassword.Reveal(),
 					got.Postgres.AppPassword.Reveal() == tt.want.Postgres.AppPassword.Reveal())
@@ -164,6 +169,22 @@ func TestLoadInvalid(t *testing.T) {
 			name:     "owner role name longer than 63 bytes",
 			env:      map[string]string{"POSTGRES_USER": strings.Repeat("a", 64)},
 			wantVars: []string{"POSTGRES_USER"},
+		},
+		{
+			name:     "KAFKA_BROKERS without a port",
+			env:      map[string]string{"KAFKA_BROKERS": "kafka:9092,kafka"},
+			wantVars: []string{"KAFKA_BROKERS"},
+			leaked:   []string{"kafka:9092"},
+		},
+		{
+			name:     "KAFKA_BROKERS with an empty entry",
+			env:      map[string]string{"KAFKA_BROKERS": "kafka:9092,,"},
+			wantVars: []string{"KAFKA_BROKERS"},
+		},
+		{
+			name:     "KAFKA_BROKERS port out of range",
+			env:      map[string]string{"KAFKA_BROKERS": "kafka:99999"},
+			wantVars: []string{"KAFKA_BROKERS"},
 		},
 		{
 			name:     "app user equals owner",

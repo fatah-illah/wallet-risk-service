@@ -79,9 +79,10 @@ func TestRunFailsWhenThePortIsTaken(t *testing.T) {
 	}
 }
 
-// TestRunServesReadinessFromTheDatabase runs the whole startup against a real PostgreSQL:
-// migrations, the app role password, the app pool, and /readyz reporting the database check.
-func TestRunServesReadinessFromTheDatabase(t *testing.T) {
+// TestRunServesReadinessFromTheDatabaseAndKafka runs the whole startup against real PostgreSQL
+// and Kafka: migrations, the app role password, the app pool, the consumer, and /readyz
+// reporting both checks.
+func TestRunServesReadinessFromTheDatabaseAndKafka(t *testing.T) {
 	if testing.Short() {
 		t.Skip("needs Docker")
 	}
@@ -90,6 +91,11 @@ func TestRunServesReadinessFromTheDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = testcontainers.TerminateContainer(pg.Container) })
+	kafka, err := testsupport.StartKafka(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = testcontainers.TerminateContainer(kafka.Container) })
 
 	// A free port: take one, release it, hand it to Run.
 	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
@@ -109,6 +115,7 @@ func TestRunServesReadinessFromTheDatabase(t *testing.T) {
 			OwnerUser: testsupport.OwnerUser, OwnerPassword: config.NewSecret(testsupport.OwnerPassword),
 			AppUser: "walletrisk_app", AppPassword: config.NewSecret("app-password"),
 		},
+		KafkaBrokers: []string{kafka.Broker},
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)

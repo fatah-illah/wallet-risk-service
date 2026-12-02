@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/fatah-illah/wallet-risk-service/internal/config"
+	"github.com/fatah-illah/wallet-risk-service/internal/consumer"
 	"github.com/fatah-illah/wallet-risk-service/internal/httpserver"
 	"github.com/fatah-illah/wallet-risk-service/internal/store"
 )
@@ -19,8 +20,9 @@ import (
 // stop grace period, so the process exits on its own before it would be killed.
 const shutdownTimeout = 5 * time.Second
 
-// Run prepares the database, starts the HTTP server and blocks until ctx is cancelled, then
-// shuts down gracefully. It returns nil after a clean shutdown, or the error that stopped it.
+// Run prepares the database, starts the consumer and the HTTP server, and blocks until ctx is
+// cancelled or either of them fails; then it stops both gracefully. It returns nil after a clean
+// shutdown, or the errors that stopped it.
 func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	// Take the port first, so a port conflict fails before any database work.
 	addr := cfg.HTTPAddr()
@@ -36,10 +38,41 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	}
 	defer pool.Close()
 
-	// The Kafka check is added in B5.
-	checks := []httpserver.ReadinessCheck{{Name: "postgres", Check: pool.Ping}}
+	cons, err := consumer.New(consumer.Config{
+		Brokers: cfg.KafkaBrokers,
+		Topic:   consumer.Topic,
+		Group:   consumer.Group,
+	}, store.NewEvents(pool), log)
+	if err != nil {
+		_ = ln.Close()
+		return err
+	}
 
-	return serve(ctx, httpserver.New(addr, log, checks), ln, log)
+	checks := []httpserver.ReadinessCheck{
+		{Name: "postgres", Check: pool.Ping},
+		{Name: "kafka", Check: cons.Ping},
+	}
+
+	// Either part stopping stops the other: a consumer failure shuts the HTTP server down, so the
+	// process exits and a restart redelivers the uncommitted record.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	consumerErr := make(chan error, 1)
+	go func() {
+		err := cons.Run(ctx)
+		if err != nil {
+			log.Error("consumer stopped", "error", err)
+		}
+		consumerErr <- err
+		cancel()
+	}()
+
+	serveErr := serve(ctx, httpserver.New(addr, log, checks), ln, log)
+	cancel()
+	if err := <-consumerErr; err != nil {
+		return errors.Join(fmt.Errorf("consumer: %w", err), serveErr)
+	}
+	return serveErr
 }
 
 func serve(ctx context.Context, srv *http.Server, ln net.Listener, log *slog.Logger) error {

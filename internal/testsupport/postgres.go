@@ -5,13 +5,15 @@ package testsupport
 import (
 	"context"
 	"fmt"
-	"os"
-	"path/filepath"
-	"regexp"
-	"runtime"
+	"sync/atomic"
+	"testing"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/testcontainers/testcontainers-go"
 	tcpostgres "github.com/testcontainers/testcontainers-go/modules/postgres"
+
+	"github.com/fatah-illah/wallet-risk-service/internal/config"
 )
 
 // Owner credentials of the test container. The owner is the image's bootstrap superuser, as in
@@ -20,33 +22,6 @@ const (
 	OwnerUser     = "walletrisk"
 	OwnerPassword = "test-owner-password"
 )
-
-var composeImage = regexp.MustCompile(`(?m)^\s*image:\s*(postgres:\S+)\s*$`)
-
-// PostgresImage returns the postgres image of compose.yaml, the single place the tag is written,
-// so tests always run the same server as `docker compose up`.
-func PostgresImage() (string, error) {
-	return PostgresImageFrom(filepath.Join(repoRoot(), "compose.yaml"))
-}
-
-// PostgresImageFrom reads the postgres image from the given compose file.
-func PostgresImageFrom(composeFile string) (string, error) {
-	data, err := os.ReadFile(composeFile) //nolint:gosec // G304: path built by the tests, not by input
-	if err != nil {
-		return "", fmt.Errorf("read compose file: %w", err)
-	}
-	m := composeImage.FindSubmatch(data)
-	if m == nil {
-		return "", fmt.Errorf("no 'image: postgres:<tag>' line in %s", composeFile)
-	}
-	return string(m[1]), nil
-}
-
-// repoRoot is the module root, found from this file's location so tests in any package agree.
-func repoRoot() string {
-	_, file, _, _ := runtime.Caller(0)
-	return filepath.Join(filepath.Dir(file), "..", "..")
-}
 
 // Postgres is a running test server.
 type Postgres struct {
@@ -57,7 +32,7 @@ type Postgres struct {
 
 // StartPostgres starts the compose.yaml postgres image. The caller terminates the container.
 func StartPostgres(ctx context.Context) (*Postgres, error) {
-	image, err := PostgresImage()
+	image, err := ComposeImage("postgres")
 	if err != nil {
 		return nil, err
 	}
@@ -85,3 +60,34 @@ func StartPostgres(ctx context.Context) (*Postgres, error) {
 	}
 	return &Postgres{Container: c, Host: host, Port: int(port.Num())}, nil
 }
+
+// NewDatabase creates an empty database of its own on the server and returns the settings for
+// it: the container's owner, and an app role named after the database that no other test uses.
+// Nothing is migrated yet.
+func (p *Postgres) NewDatabase(t *testing.T) config.Postgres {
+	t.Helper()
+	n := dbSeq.Add(1)
+	name := fmt.Sprintf("t%d", n)
+	cfg := config.Postgres{
+		Host:          p.Host,
+		Port:          p.Port,
+		DB:            OwnerUser,
+		OwnerUser:     OwnerUser,
+		OwnerPassword: config.NewSecret(OwnerPassword),
+		AppUser:       name + "_app",
+		AppPassword:   config.NewSecret(fmt.Sprintf("app-pw-%d", n)),
+	}
+
+	admin, err := pgx.Connect(t.Context(), cfg.OwnerDSN().Reveal())
+	if err != nil {
+		t.Fatalf("connect as owner: %v", err)
+	}
+	defer func() { _ = admin.Close(context.Background()) }()
+	if _, err := admin.Exec(t.Context(), "CREATE DATABASE "+name); err != nil {
+		t.Fatalf("create database: %v", err)
+	}
+	cfg.DB = name
+	return cfg
+}
+
+var dbSeq atomic.Int64

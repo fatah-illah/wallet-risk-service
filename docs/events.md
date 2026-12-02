@@ -39,7 +39,13 @@ camelCase.
 | `payload` | object | Event-specific fields (Section 3) |
 
 ### `occurredAt`
-- Format: UTC with millisecond precision and a `Z` suffix, e.g. `2026-12-02T08:15:30.123Z`.
+- Format: RFC 3339 in UTC with a `Z` suffix.
+  - **Producers send millisecond precision**, e.g. `2026-12-02T08:15:30.123Z`.
+  - **Consumers accept 0 to 9 fractional digits**, because common serializers (such as Java's
+    `Instant`) drop a zero fraction (`2026-12-02T08:15:30Z`) or write 6 or 9 digits. Any offset
+    other than `Z` (such as `+07:00` or `+00:00`) and anything unparseable is a poison message.
+  - wallet-risk-service stores the value at microsecond precision (PostgreSQL `timestamptz`),
+    truncating any further digits.
 - Value: the `created_at` of the ledger's journal row for the posting. The ledger sets it with
   PostgreSQL `now()`, which is the **start time of the posting transaction, not its commit time**.
 - So **`occurredAt` is not commit order.** A transaction that started earlier can commit, and be
@@ -144,3 +150,4 @@ Unknown fields, in the envelope or in `payload`, are **ignored**, never rejected
 | Version | Change |
 |---|---|
 | 1 | First version: `TransferCompleted`, `TopUpCompleted` |
+| 1 | Clarified `occurredAt`: producers send milliseconds; consumers accept 0–9 fractional digits with a `Z` suffix. No version change: every value valid before is still valid. |

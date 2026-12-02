@@ -1,7 +1,8 @@
 # Local stack. Copy .env.example to .env and fill in the passwords, then: docker compose up --build
 #
-# The postgres image tag below is the single source of truth: the integration tests read it from
-# this file (internal/testsupport) and check the running server's version against it.
+# The postgres and apache/kafka image tags below are the single source of truth: the integration
+# tests read them from this file (internal/testsupport), and the store tests check the running
+# PostgreSQL version against its tag.
 
 name: wallet-risk-service
 
@@ -24,12 +25,63 @@ services:
       timeout: 3s
       retries: 10
 
+  # One KRaft node (broker and controller). Automatic topic creation is off: kafka-init creates
+  # the topics, so a typo in a topic name fails instead of creating a new topic.
+  kafka:
+    image: &kafka-image apache/kafka:4.4.0
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      # The image's own data directory (owned by its user), kept in a volume across restarts.
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    # No published port: only containers on the compose network reach the broker. For a shell:
+    #   docker compose exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --list
+    volumes:
+      - kafkadata:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server kafka:9092 > /dev/null 2>&1"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+      start_period: 10s
+
+  # Creates the topics once and exits. --if-not-exists makes it safe to run on every `up`.
+  kafka-init:
+    image: *kafka-image
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        set -e
+        topics=/opt/kafka/bin/kafka-topics.sh
+        $$topics --bootstrap-server kafka:9092 --create --if-not-exists --topic wallet.transfers --partitions 6 --replication-factor 1
+        $$topics --bootstrap-server kafka:9092 --create --if-not-exists --topic wallet.transfers.dlq --partitions 1 --replication-factor 1
+        $$topics --bootstrap-server kafka:9092 --describe --topic wallet.transfers,wallet.transfers.dlq | grep PartitionCount
+    restart: "no"
+
   wallet-risk-service:
     build: .
     image: wallet-risk-service:local
     depends_on:
       postgres:
         condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    # A consumer failure (e.g. the database transaction fails) stops the process without
+    # committing the failed record's offset; the restart redelivers it. Retrying in place is B7.
+    restart: unless-stopped
     environment:
       POSTGRES_HOST: postgres
       POSTGRES_PORT: 5432
@@ -38,9 +90,11 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env (copy .env.example)}
       POSTGRES_APP_USER: ${POSTGRES_APP_USER:-walletrisk_app}
       POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:?Set POSTGRES_APP_PASSWORD in .env (copy .env.example)}
+      KAFKA_BROKERS: kafka:9092
       LOG_LEVEL: ${LOG_LEVEL:-info}
     ports:
       - "127.0.0.1:${APP_PORT:-8081}:8081"
 
 volumes:
   pgdata:
+  kafkadata:

@@ -17,6 +17,8 @@ type Config struct {
 	HTTPPort int
 	LogLevel slog.Level
 	Postgres Postgres
+	// KafkaBrokers are the seed brokers, as host:port.
+	KafkaBrokers []string
 }
 
 // Postgres holds the connection settings for the service's own database. The owner role runs
@@ -76,6 +78,7 @@ func Load(lookup LookupFunc) (Config, error) {
 			AppUser:       l.roleName("POSTGRES_APP_USER", "walletrisk_app"),
 			AppPassword:   l.secret("POSTGRES_APP_PASSWORD"),
 		},
+		KafkaBrokers: l.hostPorts("KAFKA_BROKERS", "localhost:9092"),
 	}
 	if cfg.Postgres.AppUser == cfg.Postgres.OwnerUser {
 		l.fail("POSTGRES_APP_USER", "must differ from POSTGRES_USER (the app must not connect as the owner)")
@@ -147,6 +150,22 @@ func (l *loader) port(key string, def int) int {
 		return 0
 	}
 	return n
+}
+
+// hostPorts reads a comma-separated list of host:port addresses.
+func (l *loader) hostPorts(key, def string) []string {
+	var addrs []string
+	for _, a := range strings.Split(l.str(key, def), ",") {
+		a = strings.TrimSpace(a)
+		host, port, err := net.SplitHostPort(a)
+		n, perr := strconv.Atoi(port)
+		if err != nil || host == "" || perr != nil || n < 1 || n > 65535 {
+			l.fail(key, "must be a comma-separated list of host:port")
+			return nil
+		}
+		addrs = append(addrs, a)
+	}
+	return addrs
 }
 
 func (l *loader) logLevel(key string, def slog.Level) slog.Level {

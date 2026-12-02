@@ -16,7 +16,7 @@ import (
 )
 
 func TestComposePinsTheServerVersion(t *testing.T) {
-	image, err := testsupport.PostgresImage()
+	image, err := testsupport.ComposeImage("postgres")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,13 +35,13 @@ func TestComposePinsTheServerVersion(t *testing.T) {
 	}
 }
 
-func TestPostgresImageFromFailsWithoutAnImageLine(t *testing.T) {
+func TestComposeImageFromFailsWithoutAnImageLine(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "compose.yaml")
 	if err := os.WriteFile(file, []byte("services: {}\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := testsupport.PostgresImageFrom(file); err == nil || !strings.Contains(err.Error(), "postgres") {
-		t.Errorf("PostgresImageFrom = %v, want an error naming postgres", err)
+	if _, err := testsupport.ComposeImageFrom(file, "postgres"); err == nil || !strings.Contains(err.Error(), "postgres") {
+		t.Errorf("ComposeImageFrom = %v, want an error naming postgres", err)
 	}
 }
 
