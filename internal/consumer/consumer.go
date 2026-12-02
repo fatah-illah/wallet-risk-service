@@ -60,6 +60,13 @@ type Store interface {
 	Ping(ctx context.Context) error
 }
 
+// Committer commits the group's offset for a partition up to and including the given records.
+// The Kafka client implements it and is what the consumer uses; tests in this package wrap it to
+// stop the consumer at a chosen point (docs/PLAN.md, "Crash-point tests").
+type Committer interface {
+	CommitRecords(ctx context.Context, rs ...*kgo.Record) error
+}
+
 // Config names the brokers, topics and group, and sets the retry policy. Zero retry fields take
 // the defaults.
 type Config struct {
@@ -89,11 +96,13 @@ type Stats struct {
 
 // Consumer is one member of the consumer group.
 type Consumer struct {
-	cfg     Config
-	client  *kgo.Client
-	store   Store
-	metrics *metrics.Metrics
-	log     *slog.Logger
+	cfg    Config
+	client *kgo.Client
+	store  Store
+	// committer is the client itself; only a test in this package replaces it, before Run.
+	committer Committer
+	metrics   *metrics.Metrics
+	log       *slog.Logger
 
 	mu      sync.Mutex
 	workers map[int32]*worker
@@ -141,6 +150,7 @@ func New(cfg Config, s Store, m *metrics.Metrics, log *slog.Logger) (*Consumer, 
 		return nil, fmt.Errorf("kafka client: %w", err)
 	}
 	c.client = client
+	c.committer = client
 	return c, nil
 }
 

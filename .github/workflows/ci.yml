@@ -118,3 +118,57 @@ jobs:
       - name: Tear down
         if: always()
         run: docker compose down -v --remove-orphans
+
+  # Step B10, layer 2: kills the risk service 3 times while ~500 requests go through the ledger,
+  # then checks that every event was processed once and the alerts match a clean run. About 5
+  # minutes on top of the stack start, so it runs on every push, in parallel with the other jobs.
+  crash:
+    name: Crash/restart (docker compose, with wallet-ledger-api)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      COMPOSE_FILE: compose.yaml:compose.e2e.yaml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The same throwaway credentials as the e2e job: generated here, masked, mode 600.
+      - name: Generate .env
+        run: |
+          set -euo pipefail
+          postgres_password="$(openssl rand -hex 24)"
+          app_password="$(openssl rand -hex 24)"
+          ledger_postgres_password="$(openssl rand -hex 24)"
+          ledger_app_password="$(openssl rand -hex 24)"
+          ledger_admin_password="$(openssl rand -hex 16)"
+          ledger_jwt_key="$(openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 \
+            | openssl pkcs8 -topk8 -nocrypt -outform DER | base64 -w0)"
+          for value in "$postgres_password" "$app_password" "$ledger_postgres_password" \
+            "$ledger_app_password" "$ledger_admin_password" "$ledger_jwt_key"; do
+            echo "::add-mask::$value"
+          done
+          umask 077
+          {
+            echo "POSTGRES_PASSWORD=$postgres_password"
+            echo "POSTGRES_APP_PASSWORD=$app_password"
+            echo "LEDGER_POSTGRES_PASSWORD=$ledger_postgres_password"
+            echo "LEDGER_POSTGRES_APP_PASSWORD=$ledger_app_password"
+            echo "LEDGER_ADMIN_PASSWORD=$ledger_admin_password"
+            echo "LEDGER_JWT_PRIVATE_KEY=$ledger_jwt_key"
+          } > .env
+
+      - name: Start the stack
+        run: docker compose up --build --detach --wait --wait-timeout 600
+
+      # Prints its seed: re-run the same traffic with CRASH_SEED=<seed>.
+      - name: Run scripts/crash.sh
+        run: bash scripts/crash.sh
+
+      - name: Show container logs
+        if: failure()
+        run: docker compose logs --no-color --timestamps
+
+      - name: Tear down
+        if: always()
+        run: docker compose down -v --remove-orphans

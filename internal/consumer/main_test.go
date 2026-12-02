@@ -183,6 +183,12 @@ type running struct {
 // (10 ms base, 200 ms cap) unless the test passes its own config changes.
 func (f fixture) start(t *testing.T, s Store, opts ...func(*Config)) *running {
 	t.Helper()
+	return f.startWrapped(t, s, nil, opts...)
+}
+
+// startWrapped is start with the offset committer wrapped by wrap (nil: the Kafka client as is).
+func (f fixture) startWrapped(t *testing.T, s Store, wrap func(Committer) Committer, opts ...func(*Config)) *running {
+	t.Helper()
 	cfg := Config{
 		Brokers: []string{kafka.Broker}, Topic: f.topic, DLQTopic: f.dlqTopic, Group: f.group,
 		RetryBase: 10 * time.Millisecond, RetryMax: 200 * time.Millisecond,
@@ -194,6 +200,9 @@ func (f fixture) start(t *testing.T, s Store, opts ...func(*Config)) *running {
 	c, err := New(cfg, s, m, discardLogger())
 	if err != nil {
 		t.Fatal(err)
+	}
+	if wrap != nil {
+		c.committer = wrap(c.committer)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &running{Consumer: c, metrics: m, cancel: cancel, done: make(chan error, 1)}

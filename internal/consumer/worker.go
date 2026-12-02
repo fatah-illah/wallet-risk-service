@@ -274,7 +274,7 @@ func (w *worker) commit() {
 	w.uncommitted, w.sinceCommit = nil, 0
 	ctx, cancel := context.WithTimeout(context.Background(), commitTimeout)
 	defer cancel()
-	if err := w.c.client.CommitRecords(ctx, r); err != nil {
+	if err := w.c.committer.CommitRecords(ctx, r); err != nil {
 		w.c.log.Warn("commit offset", "partition", r.Partition, "offset", r.Offset, "error", err)
 	}
 }
