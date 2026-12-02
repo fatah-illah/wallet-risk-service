@@ -5,6 +5,9 @@ GOVULNCHECK_VERSION   := v1.10.0
 
 BINARY := bin/wallet-risk-service
 
+# Extra flags for go test. CI passes -count=1 so container tests never come from the test cache.
+GOTESTFLAGS ?=
+
 .PHONY: fmt vet lint test vuln build
 
 fmt:
@@ -17,7 +20,7 @@ lint:
 	go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION) run ./...
 
 test:
-	go test -race ./...
+	go test -race $(GOTESTFLAGS) ./...
 
 vuln:
 	go run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) ./...

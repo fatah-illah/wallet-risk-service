@@ -1,5 +1,10 @@
 // Package consumer reads wallet events from Kafka, records them in the database, and commits each
-// offset only after the database transaction for its record has committed.
+// offset only after the database transaction for its record has committed (or after the record
+// has been written to the dead-letter topic).
+//
+// Each assigned partition has its own worker goroutine, which handles that partition's records
+// one at a time, in order. A worker that must retry pauses fetching for its partition only; the
+// other partitions keep going.
 package consumer
 
 import (
@@ -7,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -18,28 +24,49 @@ import (
 
 // Fixed names (docs/PLAN.md, "Topics").
 const (
-	Topic = "wallet.transfers"
-	Group = "wallet-risk-service"
+	Topic    = "wallet.transfers"
+	DLQTopic = "wallet.transfers.dlq"
+	Group    = "wallet-risk-service"
 )
 
-// Bounds for the work done after shutdown has started, so the record in flight can finish and
-// its offset be committed although the run context is already cancelled.
+// Defaults for Config (docs/PLAN.md, "Infrastructure errors" and "DLQ").
 const (
-	recordTimeout = 5 * time.Second
-	commitTimeout = 5 * time.Second
+	DefaultRetryBase          = 100 * time.Millisecond
+	DefaultRetryMax           = 30 * time.Second
+	DefaultProcessingAttempts = 5
 )
 
-// Store records one valid event, and the alerts it raises, in one database transaction. A
-// duplicate eventId writes nothing. *store.Events implements it; tests wrap it.
+// Bounds for work that must finish although shutdown or a rebalance has started.
+const (
+	recordTimeout = 5 * time.Second  // one database transaction
+	dlqTimeout    = 10 * time.Second // one DLQ write, until the broker acknowledges it
+	commitTimeout = 5 * time.Second  // one offset commit, and leaving the group
+	pingTimeout   = 2 * time.Second  // the database check after a processing error
+)
+
+// queueSize bounds the records handed to one partition's worker but not yet handled. When it is
+// full the poll loop waits, which slows fetching for every partition until the worker catches
+// up. A retrying worker pauses its partition, so its queue does not keep growing.
+const queueSize = 10_000
+
+// Store records one valid event, and the alerts it raises, in one database transaction, and
+// answers Ping. *store.Events implements it; tests wrap it.
 type Store interface {
 	Record(ctx context.Context, ev event.Event) (store.Result, error)
+	Ping(ctx context.Context) error
 }
 
-// Config names the brokers, topic and consumer group.
+// Config names the brokers, topics and group, and sets the retry policy. Zero retry fields take
+// the defaults.
 type Config struct {
-	Brokers []string
-	Topic   string
-	Group   string
+	Brokers  []string
+	Topic    string
+	DLQTopic string
+	Group    string
+
+	RetryBase          time.Duration
+	RetryMax           time.Duration
+	ProcessingAttempts int
 }
 
 // Stats counts records by outcome since the consumer started.
@@ -47,42 +74,79 @@ type Stats struct {
 	Processed          int64 // a known event, recorded for the first time
 	Duplicate          int64 // an eventId already recorded: skipped
 	SkippedUnknownType int64 // an unknown eventType: recorded and skipped
-	Invalid            int64 // a poison message: logged and skipped (the DLQ comes in B7)
+	Invalid            int64 // a poison message (sent to the DLQ)
 	Alerts             int64 // alerts raised, over all rules
+	Retries            int64 // retries scheduled, of a database write or a DLQ write
+	DLQ                int64 // records written to the DLQ and acknowledged
 }
 
 // Consumer is one member of the consumer group.
 type Consumer struct {
+	cfg    Config
 	client *kgo.Client
 	store  Store
 	log    *slog.Logger
 
-	processed, duplicate, unknownType, invalid, alerts atomic.Int64
+	mu      sync.Mutex
+	workers map[int32]*worker
+
+	// infraRetrying counts the partitions waiting out an infrastructure error; Ready fails while
+	// it is above zero.
+	infraRetrying atomic.Int64
+
+	processed, duplicate, unknownType, invalid, alerts, retries, dlq atomic.Int64
 }
 
-// New creates the Kafka client. It does not contact the brokers until Run or Ping.
-func New(cfg Config, store Store, log *slog.Logger) (*Consumer, error) {
+// New creates the Kafka client, which consumes the topic and produces to the DLQ. It does not
+// contact the brokers until Run or Ping.
+func New(cfg Config, s Store, log *slog.Logger) (*Consumer, error) {
+	if cfg.RetryBase <= 0 {
+		cfg.RetryBase = DefaultRetryBase
+	}
+	if cfg.RetryMax <= 0 {
+		cfg.RetryMax = DefaultRetryMax
+	}
+	if cfg.ProcessingAttempts <= 0 {
+		cfg.ProcessingAttempts = DefaultProcessingAttempts
+	}
+	c := &Consumer{cfg: cfg, store: s, log: log, workers: map[int32]*worker{}}
+
 	client, err := kgo.NewClient(
 		kgo.SeedBrokers(cfg.Brokers...),
 		kgo.ConsumerGroup(cfg.Group),
 		kgo.ConsumeTopics(cfg.Topic),
 		// A new group starts from the oldest record.
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
-		// Offsets are committed by Run, after the database commit, never in the background.
+		// Offsets are committed by the workers, after the database commit or the DLQ
+		// acknowledgement, never in the background.
 		kgo.DisableAutoCommit(),
-		// No rebalance while a polled batch is being processed and committed; Run allows it
-		// between batches. So a partition is never revoked with processed but uncommitted records.
-		kgo.BlockRebalanceOnPoll(),
+		kgo.OnPartitionsAssigned(c.assigned),
+		kgo.OnPartitionsRevoked(c.revoked),
+		kgo.OnPartitionsLost(c.revoked),
+		// DLQ writes: acknowledged by all in-sync replicas, idempotent (the default, stated here
+		// so it is not lost), and failed after a bounded time so a worker can retry them.
+		kgo.RequiredAcks(kgo.AllISRAcks()),
+		kgo.RecordDeliveryTimeout(dlqTimeout),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("kafka client: %w", err)
 	}
-	return &Consumer{client: client, store: store, log: log}, nil
+	c.client = client
+	return c, nil
 }
 
 // Ping is the Kafka readiness check: it fails when no broker can be reached.
 func (c *Consumer) Ping(ctx context.Context) error {
 	return c.client.Ping(ctx)
+}
+
+// Ready is the consumer readiness check: it fails while any partition is paused for an
+// infrastructure error (database or DLQ write). It never returns the error's text.
+func (c *Consumer) Ready(context.Context) error {
+	if n := c.infraRetrying.Load(); n > 0 {
+		return fmt.Errorf("%d partition(s) retrying after an infrastructure error", n)
+	}
+	return nil
 }
 
 // Stats returns the current counts.
@@ -93,106 +157,63 @@ func (c *Consumer) Stats() Stats {
 		SkippedUnknownType: c.unknownType.Load(),
 		Invalid:            c.invalid.Load(),
 		Alerts:             c.alerts.Load(),
+		Retries:            c.retries.Load(),
+		DLQ:                c.dlq.Load(),
 	}
 }
 
-// Run consumes until ctx is cancelled, then finishes the record in flight, commits the offsets
-// of the records it has processed, and leaves the group. It returns nil after a clean shutdown.
-//
-// If recording an event or committing an offset fails, Run commits what was processed before it
-// and returns the error, leaving the failed record uncommitted; the record is redelivered to the
-// next member that takes the partition (a restarted instance). Retrying in place, with backoff and
-// a paused partition, comes in B7.
+// Run consumes until ctx is cancelled, then stops every worker (a worker finishes the record in
+// flight and commits it; a worker in a backoff stops at once without committing), and leaves the
+// group. It returns nil after a clean shutdown.
 func (c *Consumer) Run(ctx context.Context) error {
-	defer c.leave(ctx)
+	defer c.shutdown(ctx)
 
 	for {
 		fetches := c.client.PollFetches(ctx)
-		if ctx.Err() != nil && fetches.Empty() {
+		if ctx.Err() != nil {
 			return nil
+		}
+		if fetches.IsClientClosed() {
+			return errors.New("kafka client closed")
 		}
 		fetches.EachError(func(topic string, partition int32, err error) {
 			if !errors.Is(err, context.Canceled) {
 				c.log.Warn("fetch error", "topic", topic, "partition", partition, "error", err)
 			}
 		})
-
-		// The last processed record of each partition: its offset + 1 is what gets committed.
-		last := map[int32]*kgo.Record{}
-		var procErr error
 		fetches.EachPartition(func(p kgo.FetchTopicPartition) {
+			c.mu.Lock()
+			w := c.workers[p.Partition]
+			c.mu.Unlock()
+			if w == nil {
+				return // revoked meanwhile; the next owner reads these records
+			}
 			for _, r := range p.Records {
-				// Stop between records, never inside one, once shutdown or a failure starts.
-				if procErr != nil || ctx.Err() != nil {
+				select {
+				case w.queue <- r:
+				case <-w.done:
+					return
+				case <-ctx.Done():
 					return
 				}
-				if err := c.handle(ctx, r); err != nil {
-					procErr = err
-					return
-				}
-				last[p.Partition] = r
 			}
 		})
-
-		if err := c.commit(ctx, last); err != nil {
-			return errors.Join(procErr, err)
-		}
-		if procErr != nil {
-			return procErr
-		}
-		c.client.AllowRebalance()
-		if ctx.Err() != nil {
-			return nil
-		}
 	}
 }
 
-// handle decodes and records one record. It returns an error only when the record could not be
-// recorded, i.e. when its offset must not be committed.
-func (c *Consumer) handle(ctx context.Context, r *kgo.Record) error {
-	ev, err := event.Decode(r.Key, r.Value)
-	if err != nil {
-		// The reason names the field and the rule; the value itself is never logged.
-		c.invalid.Add(1)
-		c.log.Warn("invalid message skipped", "partition", r.Partition, "offset", r.Offset, "reason", err.Error())
-		return nil
+// shutdown stops the workers while this member still owns their partitions, so their final
+// commits count, then leaves the group and closes the client.
+func (c *Consumer) shutdown(ctx context.Context) {
+	c.mu.Lock()
+	all := make([]int32, 0, len(c.workers))
+	for p := range c.workers {
+		all = append(all, p)
 	}
-	log := c.log.With("eventId", ev.ID, "eventType", ev.Type, "partition", r.Partition, "offset", r.Offset)
+	c.mu.Unlock()
+	c.stopWorkers(all)
 
-	// The transaction runs to completion even if shutdown starts meanwhile.
-	recCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordTimeout)
-	defer cancel()
-	res, err := c.store.Record(recCtx, ev)
-	if err != nil {
-		return fmt.Errorf("record event %s (partition %d, offset %d): %w", ev.ID, r.Partition, r.Offset, err)
-	}
-	for _, rule := range res.Alerts {
-		c.alerts.Add(1)
-		log.Info("alert raised", "rule", rule, "walletId", ev.WalletID)
-	}
-
-	switch {
-	case res.Duplicate:
-		c.duplicate.Add(1)
-		log.Debug("duplicate event skipped")
-	case ev.Transfer == nil && ev.TopUp == nil:
-		c.unknownType.Add(1)
-		log.Info("unknown event type recorded and skipped")
-	default:
-		c.processed.Add(1)
-		log.Debug("event processed")
-	}
-	return nil
-}
-
-// leave leaves the group, so its partitions move to other members at once instead of after the
-// session timeout, and closes the client. With auto-commit off, nothing is committed here.
-func (c *Consumer) leave(ctx context.Context) {
 	leaveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), commitTimeout)
 	defer cancel()
-	// Leaving waits for any rebalance in progress, and BlockRebalanceOnPoll holds a rebalance
-	// until AllowRebalance. Everything this member will commit is committed by now.
-	c.client.AllowRebalance()
 	if err := c.client.LeaveGroupContext(leaveCtx); err != nil {
 		c.log.Warn("leave consumer group", "error", err)
 	}
@@ -200,20 +221,43 @@ func (c *Consumer) leave(ctx context.Context) {
 	c.log.Info("consumer stopped")
 }
 
-// commit commits the offsets after the given records. It runs after the database commits, and
-// also during shutdown, so it does not use the run context.
-func (c *Consumer) commit(ctx context.Context, last map[int32]*kgo.Record) error {
-	if len(last) == 0 {
-		return nil
+// assigned starts a worker for each new partition of the topic.
+func (c *Consumer) assigned(_ context.Context, _ *kgo.Client, assigned map[string][]int32) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, p := range assigned[c.cfg.Topic] {
+		if c.workers[p] != nil {
+			continue
+		}
+		w := newWorker(c, p)
+		c.workers[p] = w
+		go w.run()
 	}
-	records := make([]*kgo.Record, 0, len(last))
-	for _, r := range last {
-		records = append(records, r)
+}
+
+// revoked stops the workers of partitions this member no longer owns (revoked in a rebalance, or
+// lost). It returns when they have stopped, so their last commits happen before the partitions
+// move. franz-go also calls it with no partitions at the end of a group session: nothing stops.
+func (c *Consumer) revoked(_ context.Context, _ *kgo.Client, revoked map[string][]int32) {
+	c.stopWorkers(revoked[c.cfg.Topic])
+}
+
+// stopWorkers stops the workers of the given partitions and waits for them.
+func (c *Consumer) stopWorkers(partitions []int32) {
+	c.mu.Lock()
+	var stopping []*worker
+	for _, p := range partitions {
+		if w := c.workers[p]; w != nil {
+			stopping = append(stopping, w)
+			delete(c.workers, p)
+		}
 	}
-	commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), commitTimeout)
-	defer cancel()
-	if err := c.client.CommitRecords(commitCtx, records...); err != nil {
-		return fmt.Errorf("commit offsets: %w", err)
+	c.mu.Unlock()
+
+	for _, w := range stopping {
+		close(w.quit)
 	}
-	return nil
+	for _, w := range stopping {
+		<-w.done
+	}
 }

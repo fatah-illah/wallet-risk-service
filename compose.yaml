@@ -79,8 +79,9 @@ services:
         condition: service_healthy
       kafka-init:
         condition: service_completed_successfully
-    # A consumer failure (e.g. the database transaction fails) stops the process without
-    # committing the failed record's offset; the restart redelivers it. Retrying in place is B7.
+    # Record failures are retried or dead-lettered in place; the process exits only on a fatal
+    # error (such as its Kafka client failing for good), and the restart redelivers anything
+    # uncommitted.
     restart: unless-stopped
     environment:
       POSTGRES_HOST: postgres

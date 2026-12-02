@@ -284,3 +284,37 @@ func TestInvalidReasonNeverQuotesTheValue(t *testing.T) {
 		}
 	}
 }
+
+func TestInvalidCodes(t *testing.T) {
+	tests := []struct {
+		name  string
+		key   string
+		value []byte
+		want  string
+	}{
+		{"not JSON", walletID, []byte(`{"eventId":`), CodeInvalidJSON},
+		{"array", walletID, []byte(`[1]`), CodeWrongType},
+		{"payload missing", walletID, with(t, transferJSON, "payload", nil), CodeMissingField},
+		{"eventId missing", walletID, with(t, transferJSON, "eventId", nil), CodeMissingField},
+		{"amount as string", walletID, with(t, transferJSON, "payload.amount", ptr(`"1"`)), CodeWrongType},
+		{"eventType number", walletID, with(t, transferJSON, "eventType", ptr(`7`)), CodeWrongType},
+		{"amount 0", walletID, with(t, transferJSON, "payload.amount", ptr(`0`)), CodeInvalidValue},
+		{"currency USD", walletID, with(t, transferJSON, "payload.currency", ptr(`"USD"`)), CodeInvalidValue},
+		{"occurredAt with offset", walletID, with(t, transferJSON, "occurredAt", ptr(`"2026-12-02T15:15:30.098+07:00"`)), CodeInvalidValue},
+		{"key differs", "01a20b7c-93d1-7e08-9f24-58a1c6e0b3d7", []byte(transferJSON), CodeWalletMismatch},
+		{"fromWalletId differs", walletID, with(t, transferJSON, "payload.fromWalletId", ptr(`"01a20b7c-93d1-7e08-9f24-58a1c6e0b3d7"`)), CodeWalletMismatch},
+		{"schemaVersion 2", walletID, with(t, transferJSON, "schemaVersion", ptr(`2`)), CodeUnsupportedSchemaVersion},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := Decode([]byte(tt.key), tt.value)
+			var ie *InvalidError
+			if !errors.As(err, &ie) {
+				t.Fatalf("Decode = %v, want an *InvalidError", err)
+			}
+			if ie.Code != tt.want {
+				t.Errorf("code = %q, want %q", ie.Code, tt.want)
+			}
+		})
+	}
+}

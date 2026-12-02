@@ -73,17 +73,30 @@ func run(m *testing.M) int {
 	return m.Run()
 }
 
-// fixture is one test's topic, group and migrated database.
+// fixture is one test's topic, DLQ topic, group and migrated database.
 type fixture struct {
-	topic, group string
-	pool         *pgxpool.Pool
-	events       *store.Events
+	topic, dlqTopic, group string
+	pool                   *pgxpool.Pool
+	events                 *store.Events
 }
 
 func newFixture(t *testing.T) fixture {
 	t.Helper()
+	f := newFixtureWithoutDLQ(t)
+	f.createDLQ(t)
+	return f
+}
+
+// newFixtureWithoutDLQ leaves the DLQ topic missing (automatic topic creation is off), so DLQ
+// writes fail until createDLQ.
+func newFixtureWithoutDLQ(t *testing.T) fixture {
+	t.Helper()
 	n := seq.Add(1)
-	f := fixture{topic: fmt.Sprintf("wallet.transfers.t%d", n), group: fmt.Sprintf("group-t%d", n)}
+	f := fixture{
+		topic:    fmt.Sprintf("wallet.transfers.t%d", n),
+		dlqTopic: fmt.Sprintf("wallet.transfers.t%d.dlq", n),
+		group:    fmt.Sprintf("group-t%d", n),
+	}
 	// Several partitions, as in compose, so per-partition offsets are what the tests check.
 	if _, err := admin.CreateTopic(t.Context(), 3, 1, nil, f.topic); err != nil {
 		t.Fatalf("create topic: %v", err)
@@ -95,6 +108,52 @@ func newFixture(t *testing.T) fixture {
 	t.Cleanup(pool.Close)
 	f.pool, f.events = pool, store.NewEvents(pool, rules.DefaultConfig())
 	return f
+}
+
+func (f fixture) createDLQ(t *testing.T) {
+	t.Helper()
+	if _, err := admin.CreateTopic(t.Context(), 1, 1, nil, f.dlqTopic); err != nil {
+		t.Fatalf("create DLQ topic: %v", err)
+	}
+}
+
+// dlqRecords reads the DLQ topic from the start until it has seen want records or 30 s pass, then
+// waits briefly for any extra record, and returns everything it read.
+func (f fixture) dlqRecords(t *testing.T, want int) []*kgo.Record {
+	t.Helper()
+	cl, err := kgo.NewClient(kgo.SeedBrokers(kafka.Broker), kgo.ConsumeTopics(f.dlqTopic),
+		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	var out []*kgo.Record
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		wait := time.Until(deadline)
+		if len(out) >= want {
+			wait = time.Second // a short look for records beyond want
+		}
+		if wait <= 0 {
+			return out
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), wait)
+		fetches := cl.PollFetches(ctx)
+		cancel()
+		got := fetches.Records()
+		out = append(out, got...)
+		if len(got) == 0 && (len(out) >= want || time.Now().After(deadline)) {
+			return out
+		}
+	}
+}
+
+func headers(r *kgo.Record) map[string]string {
+	h := map[string]string{}
+	for _, kv := range r.Headers {
+		h[kv.Key] = string(kv.Value)
+	}
+	return h
 }
 
 func discardLogger() *slog.Logger {
@@ -118,10 +177,18 @@ type running struct {
 	done   chan error
 }
 
-// start runs a consumer of the fixture's topic and group with the given store.
-func (f fixture) start(t *testing.T, s Store) *running {
+// start runs a consumer of the fixture's topics and group with the given store. Retries are fast
+// (10 ms base, 200 ms cap) unless the test passes its own config changes.
+func (f fixture) start(t *testing.T, s Store, opts ...func(*Config)) *running {
 	t.Helper()
-	c, err := New(Config{Brokers: []string{kafka.Broker}, Topic: f.topic, Group: f.group}, s, discardLogger())
+	cfg := Config{
+		Brokers: []string{kafka.Broker}, Topic: f.topic, DLQTopic: f.dlqTopic, Group: f.group,
+		RetryBase: 10 * time.Millisecond, RetryMax: 200 * time.Millisecond,
+	}
+	for _, o := range opts {
+		o(&cfg)
+	}
+	c, err := New(cfg, s, discardLogger())
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -2,7 +2,6 @@ package consumer
 
 import (
 	"context"
-	"errors"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -123,79 +122,6 @@ func TestUnknownEventTypeIsRecordedSkippedAndCounted(t *testing.T) {
 	}
 	if s := c.Stats(); s.Processed != 0 {
 		t.Errorf("processed = %d, want 0", s.Processed)
-	}
-	if off := f.committed(t, r.Partition); off != 1 {
-		t.Errorf("committed offset = %d, want 1", off)
-	}
-}
-
-func TestInvalidMessagesDoNotStopThePartition(t *testing.T) {
-	f := newFixture(t)
-	// Same key, so all three are on one partition, in this order.
-	first := f.produce(t, walletID, []byte(`{"eventId": not json`))
-	f.produce(t, walletID, []byte(strings.Replace(topUpJSON, `"IDR"`, `"USD"`, 1)))
-	f.produce(t, walletID, []byte(transferJSON))
-
-	c := f.start(t, f.events)
-	waitFor(t, "the valid event after two invalid ones", func() bool { return c.Stats().Processed == 1 })
-	if err := c.stop(t); err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-
-	if s := c.Stats(); s.Invalid != 2 {
-		t.Errorf("invalid = %d, want 2", s.Invalid)
-	}
-	var id string
-	if err := f.pool.QueryRow(t.Context(), "SELECT event_id::text FROM processed_events").Scan(&id); err != nil || id != transferEventID {
-		t.Errorf("processed_events = %q (%v), want only %s", id, err, transferEventID)
-	}
-	if off := f.committed(t, first.Partition); off != 3 {
-		t.Errorf("committed offset = %d, want 3", off)
-	}
-}
-
-// failingStore fails every call without touching the database, like a transaction that fails
-// before it commits.
-type failingStore struct {
-	calls atomic.Int64
-}
-
-func (s *failingStore) Record(context.Context, event.Event) (store.Result, error) {
-	s.calls.Add(1)
-	return store.Result{}, errors.New("simulated transaction failure")
-}
-
-func TestFailedTransactionIsNotCommittedAndIsRedelivered(t *testing.T) {
-	f := newFixture(t)
-	r := f.produce(t, walletID, []byte(transferJSON))
-
-	// The first member fails to record the event and stops.
-	failing := &failingStore{}
-	first := f.start(t, failing)
-	select {
-	case err := <-first.done:
-		if err == nil || !strings.Contains(err.Error(), "simulated transaction failure") {
-			t.Fatalf("Run = %v, want the store's error", err)
-		}
-		first.done <- err
-	case <-time.After(30 * time.Second):
-		t.Fatal("the consumer did not stop after the store failed")
-	}
-	if failing.calls.Load() != 1 {
-		t.Errorf("store calls = %d, want 1", failing.calls.Load())
-	}
-	if off := f.committed(t, r.Partition); off != -1 {
-		t.Errorf("committed offset after the failure = %d, want none", off)
-	}
-
-	// The next member of the group gets the same record and records it.
-	second := f.start(t, f.events)
-	waitFor(t, "the redelivered event to be processed", func() bool { return second.Stats().Processed == 1 })
-	if err := second.stop(t); err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-	if n := f.count(t, "processed_events"); n != 1 {
-		t.Errorf("processed_events rows = %d, want 1", n)
 	}
 	if off := f.committed(t, r.Partition); off != 1 {
 		t.Errorf("committed offset = %d, want 1", off)

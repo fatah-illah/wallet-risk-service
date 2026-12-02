@@ -13,7 +13,7 @@ import (
 // instead of hanging the probe.
 const checkTimeout = 2 * time.Second
 
-// ReadinessCheck is one dependency /readyz checks (the database in B4, Kafka in B5). Check
+// ReadinessCheck is one dependency /readyz checks (the database, Kafka, the consumer). Check
 // returns nil when the dependency is usable. Its error is logged, never sent to the caller.
 type ReadinessCheck struct {
 	Name  string

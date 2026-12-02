@@ -43,9 +43,10 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 
 	events := store.NewEvents(pool, cfg.Rules)
 	cons, err := consumer.New(consumer.Config{
-		Brokers: cfg.KafkaBrokers,
-		Topic:   consumer.Topic,
-		Group:   consumer.Group,
+		Brokers:  cfg.KafkaBrokers,
+		Topic:    consumer.Topic,
+		DLQTopic: consumer.DLQTopic,
+		Group:    consumer.Group,
 	}, events, log)
 	if err != nil {
 		_ = ln.Close()
@@ -55,10 +56,12 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	checks := []httpserver.ReadinessCheck{
 		{Name: "postgres", Check: pool.Ping},
 		{Name: "kafka", Check: cons.Ping},
+		// Not ready while any partition is paused for a database or DLQ outage.
+		{Name: "consumer", Check: cons.Ready},
 	}
 
-	// Either part stopping stops the other: a consumer failure shuts the HTTP server down, so the
-	// process exits and a restart redelivers the uncommitted record.
+	// Either part stopping stops the other. Record failures never stop the consumer (it retries or
+	// dead-letters them); it returns an error only if its Kafka client fails for good.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	pruned := make(chan struct{})

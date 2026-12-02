@@ -5,10 +5,14 @@ package testsupport
 import (
 	"context"
 	"fmt"
+	"net/netip"
+	"strconv"
 	"sync/atomic"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/network"
 
 	"github.com/testcontainers/testcontainers-go"
 	tcpostgres "github.com/testcontainers/testcontainers-go/modules/postgres"
@@ -30,18 +34,34 @@ type Postgres struct {
 	Port      int
 }
 
-// StartPostgres starts the compose.yaml postgres image. The caller terminates the container.
+// StartPostgres starts the compose.yaml postgres image on a random host port. The caller
+// terminates the container.
 func StartPostgres(ctx context.Context) (*Postgres, error) {
+	return startPostgres(ctx)
+}
+
+// StartPostgresOnPort starts it on a fixed host port, so a test can stop and start the container
+// and clients reconnect to the same address. (Docker gives a random port a new number on every
+// start.)
+func StartPostgresOnPort(ctx context.Context, hostPort int) (*Postgres, error) {
+	return startPostgres(ctx, testcontainers.WithHostConfigModifier(func(hc *container.HostConfig) {
+		hc.PortBindings = network.PortMap{
+			network.MustParsePort("5432/tcp"): {{HostIP: netip.MustParseAddr("127.0.0.1"), HostPort: strconv.Itoa(hostPort)}},
+		}
+	}))
+}
+
+func startPostgres(ctx context.Context, opts ...testcontainers.ContainerCustomizer) (*Postgres, error) {
 	image, err := ComposeImage("postgres")
 	if err != nil {
 		return nil, err
 	}
-	c, err := tcpostgres.Run(ctx, image,
+	c, err := tcpostgres.Run(ctx, image, append([]testcontainers.ContainerCustomizer{
 		tcpostgres.WithDatabase(OwnerUser),
 		tcpostgres.WithUsername(OwnerUser),
 		tcpostgres.WithPassword(OwnerPassword),
 		tcpostgres.BasicWaitStrategies(),
-	)
+	}, opts...)...)
 	if err != nil {
 		if c != nil {
 			_ = testcontainers.TerminateContainer(c)
