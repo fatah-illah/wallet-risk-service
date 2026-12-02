@@ -1,0 +1,62 @@
+# End-to-end stack: compose.yaml plus wallet-ledger-api and its own PostgreSQL. Used as an
+# overlay, so `docker compose up` (compose.yaml alone) stays the dev stack without the ledger:
+#
+#   export COMPOSE_FILE=compose.yaml:compose.e2e.yaml   # or pass both with -f
+#   docker compose up --build --wait
+#   bash scripts/e2e.sh
+#   docker compose down -v
+#
+# The overlay sets its own project name, so `down -v` here never removes the dev stack's volumes.
+# Both stacks publish port 8081, so run one at a time.
+#
+# The ledger's variables in .env all start with LEDGER_ (see .env.example), so none of them can be
+# mistaken for, or collide with, the risk service's.
+
+name: wallet-risk-service-e2e
+
+services:
+  # Same image and healthcheck as this service's postgres (one tag, written once in compose.yaml),
+  # with the ledger's own database, owner, password and volume.
+  ledger-postgres:
+    extends:
+      file: compose.yaml
+      service: postgres
+    environment:
+      POSTGRES_DB: walletledger
+      POSTGRES_USER: walletledger
+      POSTGRES_PASSWORD: ${LEDGER_POSTGRES_PASSWORD:?Set LEDGER_POSTGRES_PASSWORD in .env (see .env.example)}
+    volumes:
+      - ledger-pgdata:/var/lib/postgresql
+
+  ledger:
+    # Built from its Git repository at a fixed commit, never a branch: the e2e stack always runs
+    # the same ledger code (docs/PLAN.md, "Pinned versions").
+    build:
+      context: https://github.com/fatah-illah/wallet-ledger-api.git#d91510e26c53f8ef62d489955d668747b15b4a34
+    image: wallet-ledger-api:d91510e26c53
+    depends_on:
+      ledger-postgres:
+        condition: service_healthy
+      # The topics must exist before the outbox publisher sends (broker auto-create is off).
+      kafka-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    environment:
+      POSTGRES_HOST: ledger-postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: walletledger
+      POSTGRES_USER: walletledger
+      POSTGRES_PASSWORD: ${LEDGER_POSTGRES_PASSWORD:?Set LEDGER_POSTGRES_PASSWORD in .env (see .env.example)}
+      POSTGRES_APP_USER: walletledger_app
+      POSTGRES_APP_PASSWORD: ${LEDGER_POSTGRES_APP_PASSWORD:?Set LEDGER_POSTGRES_APP_PASSWORD in .env (see .env.example)}
+      ADMIN_EMAIL: ${LEDGER_ADMIN_EMAIL:-admin@walletledger.local}
+      ADMIN_PASSWORD: ${LEDGER_ADMIN_PASSWORD:?Set LEDGER_ADMIN_PASSWORD in .env (see .env.example)}
+      # Blank: the ledger generates a temporary key, and tokens stop working when it restarts.
+      JWT_PRIVATE_KEY: ${LEDGER_JWT_PRIVATE_KEY:-}
+      OUTBOX_PUBLISHER_ENABLED: "true"
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    ports:
+      - "127.0.0.1:${LEDGER_PORT:-8080}:8080"
+
+volumes:
+  ledger-pgdata:

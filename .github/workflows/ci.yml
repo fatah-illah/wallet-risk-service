@@ -60,3 +60,61 @@ jobs:
         with:
           persist-credentials: false
       - run: docker build -t wallet-risk-service:ci .
+
+  # The whole flow: wallet-ledger-api (built from its pinned commit) -> Kafka -> this service.
+  # Also builds this service's image through compose, so a broken Dockerfile fails it too.
+  e2e:
+    name: End-to-end (docker compose, with wallet-ledger-api)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # The e2e overlay on top of the dev stack; every docker compose command below uses both.
+      COMPOSE_FILE: compose.yaml:compose.e2e.yaml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Throwaway credentials for this run only, as in wallet-ledger-api: generated here (no
+      # GitHub secrets), masked in the log, written to a git-ignored .env readable only by the
+      # runner user, and gone with the runner. The JWT key is PKCS#8 DER as base64, so no PEM
+      # header appears anywhere.
+      - name: Generate .env
+        run: |
+          set -euo pipefail
+          postgres_password="$(openssl rand -hex 24)"
+          app_password="$(openssl rand -hex 24)"
+          ledger_postgres_password="$(openssl rand -hex 24)"
+          ledger_app_password="$(openssl rand -hex 24)"
+          ledger_admin_password="$(openssl rand -hex 16)"
+          # pkcs8 -topk8: OpenSSL 3's "genpkey -outform DER" writes PKCS#1; the ledger needs PKCS#8.
+          ledger_jwt_key="$(openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 \
+            | openssl pkcs8 -topk8 -nocrypt -outform DER | base64 -w0)"
+          for value in "$postgres_password" "$app_password" "$ledger_postgres_password" \
+            "$ledger_app_password" "$ledger_admin_password" "$ledger_jwt_key"; do
+            echo "::add-mask::$value"
+          done
+          umask 077
+          {
+            echo "POSTGRES_PASSWORD=$postgres_password"
+            echo "POSTGRES_APP_PASSWORD=$app_password"
+            echo "LEDGER_POSTGRES_PASSWORD=$ledger_postgres_password"
+            echo "LEDGER_POSTGRES_APP_PASSWORD=$ledger_app_password"
+            echo "LEDGER_ADMIN_PASSWORD=$ledger_admin_password"
+            echo "LEDGER_JWT_PRIVATE_KEY=$ledger_jwt_key"
+          } > .env
+
+      - name: Start the stack
+        run: docker compose up --build --detach --wait --wait-timeout 600
+
+      # Exits non-zero at the first unexpected response, after printing it.
+      - name: Run scripts/e2e.sh
+        run: bash scripts/e2e.sh
+
+      - name: Show container logs
+        if: failure()
+        run: docker compose logs --no-color --timestamps
+
+      - name: Tear down
+        if: always()
+        run: docker compose down -v --remove-orphans
