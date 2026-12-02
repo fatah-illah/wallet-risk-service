@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -70,14 +71,17 @@ func Load(lookup LookupFunc) (Config, error) {
 			Host:          l.str("POSTGRES_HOST", "localhost"),
 			Port:          l.port("POSTGRES_PORT", 5432),
 			DB:            l.str("POSTGRES_DB", "walletrisk"),
-			OwnerUser:     l.str("POSTGRES_USER", "walletrisk"),
+			OwnerUser:     l.roleName("POSTGRES_USER", "walletrisk"),
 			OwnerPassword: l.secret("POSTGRES_PASSWORD"),
-			AppUser:       l.str("POSTGRES_APP_USER", "walletrisk_app"),
+			AppUser:       l.roleName("POSTGRES_APP_USER", "walletrisk_app"),
 			AppPassword:   l.secret("POSTGRES_APP_PASSWORD"),
 		},
 	}
 	if cfg.Postgres.AppUser == cfg.Postgres.OwnerUser {
 		l.fail("POSTGRES_APP_USER", "must differ from POSTGRES_USER (the app must not connect as the owner)")
+	}
+	if p := cfg.Postgres; p.AppPassword.Reveal() != "" && p.AppPassword.Reveal() == p.OwnerPassword.Reveal() {
+		l.fail("POSTGRES_APP_PASSWORD", "must differ from POSTGRES_PASSWORD")
 	}
 
 	if len(l.problems) > 0 {
@@ -109,6 +113,18 @@ func (l *loader) str(key, def string) string {
 		return v
 	}
 	return def
+}
+
+// roleNamePattern is the shape accepted for PostgreSQL role names: lower case, so the name needs
+// no quoting rules to be understood, and at most 63 bytes, PostgreSQL's identifier limit.
+var roleNamePattern = regexp.MustCompile(`^[a-z_][a-z0-9_]{0,62}$`)
+
+func (l *loader) roleName(key, def string) string {
+	v := l.str(key, def)
+	if !roleNamePattern.MatchString(v) {
+		l.fail(key, "must match "+roleNamePattern.String())
+	}
+	return v
 }
 
 func (l *loader) secret(key string) Secret {

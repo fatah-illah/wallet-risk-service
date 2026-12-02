@@ -149,10 +149,27 @@ func TestLoadInvalid(t *testing.T) {
 			leaked:   []string{"verbose"},
 		},
 		{
-			name:     "app user equals owner",
-			env:      map[string]string{"POSTGRES_USER": "same-user", "POSTGRES_APP_USER": "same-user"},
+			name:     "app password equals owner password",
+			env:      map[string]string{"POSTGRES_APP_PASSWORD": ownerPassword},
+			wantVars: []string{"POSTGRES_APP_PASSWORD"},
+			leaked:   []string{ownerPassword},
+		},
+		{
+			name:     "app role name with upper case and quote",
+			env:      map[string]string{"POSTGRES_APP_USER": `App"x`},
 			wantVars: []string{"POSTGRES_APP_USER"},
-			leaked:   []string{"same-user", ownerPassword, appPassword},
+			leaked:   []string{`App"x`},
+		},
+		{
+			name:     "owner role name longer than 63 bytes",
+			env:      map[string]string{"POSTGRES_USER": strings.Repeat("a", 64)},
+			wantVars: []string{"POSTGRES_USER"},
+		},
+		{
+			name:     "app user equals owner",
+			env:      map[string]string{"POSTGRES_USER": "same_user", "POSTGRES_APP_USER": "same_user"},
+			wantVars: []string{"POSTGRES_APP_USER"},
+			leaked:   []string{"same_user", ownerPassword, appPassword},
 		},
 	}
 	for _, tt := range tests {
